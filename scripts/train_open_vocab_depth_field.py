@@ -19,6 +19,7 @@ import tqdm  # type: ignore[import-untyped]
 import optollama.data
 import optollama.model
 import optollama.utils
+from optollama.model.open_vocab_depth_field_length import LENGTH_DFM_PROCESS, OpenVocabularyLengthDFM, active_bins
 from scripts.train_open_layer_flow import (
     autocast_context,
     make_loader,
@@ -48,6 +49,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-val-samples", type=int, default=None)
     parser.add_argument("--max-train-steps", type=int, default=None)
     parser.add_argument("--smoke-test", action="store_true", help="Run one tiny real-data optimizer step.")
+    parser.add_argument("--check-depth-memory", action="store_true", help="Probe maximum-depth Length DFM training on CUDA without saving.")
     return parser.parse_args()
 
 
@@ -232,6 +234,8 @@ def make_collator(
          "max_total_nm": float(nested(block, "THICKNESS", "MAX_TOTAL_NM", default=10_000.0))}
         if joint else {"dz_nm": float(grid.get("DZ_NM", 5.0)), "max_total_nm": float(grid.get("MAX_THICKNESS_NM", 10_000.0))}
     )
+    if nested(block, "DENOISING", "PROCESS") == LENGTH_DFM_PROCESS:
+        geometry["supervise_empty"] = True
     return collator_type(
         wavelengths_nm=wavelengths,
         catalog=catalog,
@@ -395,6 +399,66 @@ def compute_joint_loss(
     return losses
 
 
+def compute_length_loss(
+    model: torch.nn.Module, core: OpenVocabularyLengthDFM, batch: dict[str, torch.Tensor], train_cfg: dict[str, Any]
+) -> dict[str, torch.Tensor]:
+    """Supervise the conditional length posterior and the clean labels on the occupied prefix."""
+    valid_rows = batch["sample_mask"]
+    full_fields = batch["clean_fields"]
+    lengths = (full_fields != core.void_id).sum(1).masked_fill(~valid_rows, 0)
+    patch = core.depth_patch_size
+    width = max(patch, ((int(lengths.max()) + patch - 1) // patch) * patch)
+    clean = full_fields[:, :width].contiguous()
+    active = active_bins(lengths, width)
+    times = torch.rand(len(lengths), device=clean.device)
+    noised, corrupted = core.corrupt_prefix(clean, lengths, times, batch["candidate_mask"])
+    spectra = batch["target_spectrum"].transpose(1, 2)
+    dropout = float(train_cfg.get("CONDITION_DROPOUT_PROB", 0.0)) if model.training else 0.0
+    dropped_spectra, dropped = optollama.model.drop_spectrum_condition(spectra, dropout)
+    logits, length_logits = model(
+        spectra,
+        noised,
+        times,
+        lengths=lengths,
+        wavelengths_nm=batch["wavelengths_nm"],
+        candidate_nk=batch["candidate_nk"],
+        candidate_mask=batch["candidate_mask"],
+        incidence_angle_deg=batch["incidence_angle_deg"],
+        polarization_id=batch["polarization_id"],
+        denoising_spectra=dropped_spectra if dropout else None,
+    )
+    bins = active.sum().clamp_min(1)
+    rows = valid_rows.sum().clamp_min(1)
+    material_sum = functional.cross_entropy(
+        logits.flatten(0, 1), clean.masked_fill(~active, -100).flatten(), reduction="sum"
+    )
+    length_sum = functional.cross_entropy(length_logits, lengths.masked_fill(~valid_rows, -100), reduction="sum")
+    material = material_sum / bins
+    thickness = length_sum / rows
+    objective = material + float(train_cfg.get("THICKNESS_LOSS_WEIGHT", 0.1)) * thickness
+    if model.training and isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        # DDP averages rank gradients, so normalize the two sums by global counts.
+        counts = torch.stack((active.sum(), valid_rows.sum()))
+        torch.distributed.all_reduce(counts)
+        global_bins, global_rows = counts.clamp_min(1).unbind()
+        global_loss = torch.distributed.get_world_size() * (
+            material_sum / global_bins + float(train_cfg.get("THICKNESS_LOSS_WEIGHT", 0.1)) * length_sum / global_rows
+        )
+        objective = global_loss + (objective - global_loss).detach()
+    correct = logits.argmax(-1) == clean
+    return {
+        "loss": objective,
+        "material_loss": material,
+        "thickness_loss": thickness,
+        "thickness_mae_bins": ((length_logits.argmax(-1) - lengths).abs() * valid_rows).sum() / rows,
+        "accuracy": (correct & active).sum() / bins,
+        "corrupted_accuracy": (correct & corrupted).sum() / corrupted.sum().clamp_min(1),
+        "noise_probability": core.noise_probability(times).mean(),
+        "corrupted_fraction": corrupted.sum() / bins,
+        "condition_dropped": dropped.float().mean(),
+    }
+
+
 def compute_loss(
     model: torch.nn.Module,
     batch: dict[str, torch.Tensor],
@@ -405,6 +469,8 @@ def compute_loss(
     core = unwrap_model(model)
     if isinstance(core, optollama.model.OpenLayerJointDFM):
         return compute_joint_loss(model, core, batch, train_cfg)
+    if isinstance(core, OpenVocabularyLengthDFM):
+        return compute_length_loss(model, core, batch, train_cfg)
     clean = batch["clean_fields"].long()
     timesteps = torch.rand(clean.shape[0], device=clean.device)
     noised, corrupted = core.corrupt(
@@ -530,9 +596,12 @@ def run_epoch(
     model.train(training)
     core = unwrap_model(model)
     joint = isinstance(core, optollama.model.OpenLayerJointDFM)
+    variable_length = isinstance(core, OpenVocabularyLengthDFM)
     keys = ("loss", "accuracy", "corrupted_accuracy", "noise_probability", "corrupted_fraction", "condition_dropped")
     if joint:
         keys += ("material_loss", "thickness_loss", "count_loss", "count_accuracy")
+    elif variable_length:
+        keys += ("material_loss", "thickness_loss", "thickness_mae_bins")
     replacement_generator = None
     if training and joint and float(train_cfg.get("VISIBLE_MATERIAL_REPLACE_PEAK", 0.0)) > 0:
         replacement_generator = torch.Generator(device=device)
@@ -540,7 +609,7 @@ def run_epoch(
     totals = torch.zeros(len(keys) + 1, dtype=torch.float64, device=device)
     flow_totals = (
         torch.zeros((8, 3), dtype=torch.float64, device=device)
-        if isinstance(unwrap_model(model), optollama.model.OpenVocabularyDepthFieldDFM)
+        if isinstance(core, optollama.model.OpenVocabularyDepthFieldDFM) and not variable_length
         else None
     )
     local_rows = 0
@@ -586,7 +655,7 @@ def run_epoch(
             break
         if training and resume_state is not None and step == start_batch:
             restore_rank_state(resume_state["rng"])
-        selected = raw if joint else select_valid_rows(raw)
+        selected = raw if joint or variable_length else select_valid_rows(raw)
         if selected is None:
             continue
         batch = {key: value.to(device, non_blocking=True) for key, value in selected.items()}
@@ -716,6 +785,8 @@ def run_epoch(
                 corr=f"{100 * running['corrupted_accuracy']:.1f}%",
                 refresh=False,
                 **({key: f"{running[key]:.4f}" for key in ("material_loss", "thickness_loss", "count_loss")} if joint else {}),
+                **({key: f"{running[key]:.4f}" for key in ("material_loss", "thickness_loss", "thickness_mae_bins")}
+                   if variable_length else {}),
                 **{key: f"{running[key]:.1%}" for key in ("wrong_visible_fraction", "wrong_visible_accuracy") if key in running},
             )
         if (
@@ -790,6 +861,56 @@ def joint_metric_suffix(metrics: dict[str, float], enabled: bool) -> str:
     )
 
 
+def length_metric_suffix(metrics: dict[str, float], process: str) -> str:
+    """Report the independent length and material objectives."""
+    if process != LENGTH_DFM_PROCESS:
+        return ""
+    return (
+        f", material_loss={metrics['material_loss']:.5f}, thickness_loss={metrics['thickness_loss']:.5f}"
+        f", thickness_mae_bins={metrics['thickness_mae_bins']:.2f}"
+    )
+
+
+def check_length_memory(
+    model: torch.nn.Module, core: OpenVocabularyLengthDFM, optimizer: torch.optim.Optimizer, ema: ModelEma | None,
+    device: torch.device, amp_dtype: torch.dtype | None, batch_size: int, train_cfg: dict[str, Any], rank: int,
+) -> None:
+    """Exercise optimizer and DDP allocation with every row at the thickness cap."""
+    points = core.spectrum_shape[-1]
+    bank = core.max_candidates
+    batch = {
+        "clean_fields": torch.randint(bank, (batch_size, core.depth_bins), device=device),
+        "sample_mask": torch.ones(batch_size, dtype=torch.bool, device=device),
+        "target_spectrum": torch.rand((batch_size, points, 3), device=device).softmax(-1),
+        "wavelengths_nm": torch.linspace(300, 1700, points, device=device).expand(batch_size, -1),
+        "candidate_nk": torch.rand((batch_size, bank, points, 2), device=device),
+        "candidate_mask": torch.ones((batch_size, bank), dtype=torch.bool, device=device),
+        "incidence_angle_deg": torch.zeros(batch_size, device=device),
+        "polarization_id": torch.zeros(batch_size, dtype=torch.long, device=device),
+    }
+    torch.cuda.reset_peak_memory_stats(device)
+    model.train()
+    for _ in range(3):
+        optimizer.zero_grad(set_to_none=True)
+        with autocast_context(device, amp_dtype):
+            loss = compute_length_loss(model, core, batch, train_cfg)["loss"]
+        if not synchronized_finite(loss):
+            raise FloatingPointError("Non-finite loss in the maximum-depth probe.")
+        loss.backward()
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float(train_cfg.get("GRAD_CLIP", 1.0)))
+        if not synchronized_finite(norm):
+            raise FloatingPointError("Non-finite gradients in the maximum-depth probe.")
+        optimizer.step()
+        if ema is not None:
+            ema.update(model)
+    torch.cuda.synchronize(device)
+    peak = torch.cuda.max_memory_allocated(device) / 1024**3
+    reserved = torch.cuda.max_memory_reserved(device) / 1024**3
+    capacity = torch.cuda.get_device_properties(device).total_memory / 1024**3
+    print(f"[rank {rank}] Cap-depth check: {batch_size} x {core.depth_bins} bins; "
+          f"peak allocated={peak:.2f} GiB, reserved={reserved:.2f} GiB, GPU total={capacity:.2f} GiB.")
+
+
 def main() -> None:
     """Train and checkpoint an open-vocabulary depth-field model."""
     args = parse_args()
@@ -799,9 +920,12 @@ def main() -> None:
     )
     joint = "OPEN_LAYER_DFM_JOINT" in cfg
     block = cfg.get("OPEN_LAYER_DFM_JOINT" if joint else "OPEN_VOCAB_DEPTH_FIELD") or {}
+    variable_length = not joint and nested(block, "DENOISING", "PROCESS") == LENGTH_DFM_PROCESS
+    if args.check_depth_memory and (not variable_length or args.smoke_test or args.resume or nested(cfg, "CHECKPOINT", "RESUME")):
+        raise ValueError("--check-depth-memory requires a fresh, full-size Length DFM config.")
     checkpoint_prefix = "open-layer-dfm-joint" if joint else "open-vocab-depth"
     model_metadata_key = "open_layer_dfm_joint_config" if joint else "open_vocab_depth_field_config"
-    label = "Joint layer DFM" if joint else "Open-vocab depth"
+    label = "Joint layer DFM" if joint else ("Length Patch4 DFM" if variable_length else "Open-vocab depth")
     train_cfg = nested(block, "TRAIN", default={}) or {}
     if args.visible_material_replace_peak is not None:
         if not joint:
@@ -831,10 +955,14 @@ def main() -> None:
 
     setup_device, local_rank, rank, world = optollama.utils.setup_run(cfg, make_dirs=False)
     device = torch.device(args.device or setup_device)
+    if args.check_depth_memory and device.type != "cuda":
+        raise ValueError("--check-depth-memory requires CUDA.")
     if device.type == "cuda":
         torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
-        torch.set_float32_matmul_precision("highest" if joint and nested(block, "MODEL", "FP32_ATTENTION", default=True) else "high")
+        torch.backends.cudnn.benchmark = not variable_length
+        torch.set_float32_matmul_precision(
+            "highest" if (joint or variable_length) and nested(block, "MODEL", "FP32_ATTENTION", default=True) else "high"
+        )
     tokens, token_to_idx, idx_to_token, _, _, _, eos_idx, pad_idx, msk_idx = optollama.data.init_tokens(cfg["TOKENS_PATH"])
     material_names = optollama.data.material_names_from_tokens(tokens)
     catalog = optollama.data.load_material_catalog(cfg["MATERIALS_PATH"], material_names)
@@ -855,11 +983,11 @@ def main() -> None:
         cfg, split="train", collator=train_collator, subset_n=train_n, rank=rank, world_size=world
     )
     _, val_loader = make_loader(cfg, split="test", collator=val_collator, subset_n=val_n, rank=rank, world_size=world)
-    if joint:
+    if joint or variable_length:
         if len(train_loader) * int(cfg["TRAIN_BATCH_SIZE"]) * world != train_n:
-            raise ValueError("Joint DFM requires all requested training rows and a sample count divisible by the global batch size.")
+            raise ValueError(f"{label} requires all requested training rows and a sample count divisible by the global batch size.")
         if len(val_loader.dataset) * world != val_n:
-            raise ValueError("Joint DFM requires all requested validation rows, evenly partitioned across ranks.")
+            raise ValueError(f"{label} requires all requested validation rows, evenly partitioned across ranks.")
     if int(train_cfg.get("CHECKPOINT_EVERY_STEPS", 0)) and not hasattr(train_dataset, "set_resume_batch"):
         raise ValueError("Mid-epoch checkpoints require DATA_LOADING.SHARDED_LOADING: true.")
 
@@ -890,9 +1018,9 @@ def main() -> None:
                 hybrid_dilations=(1, 2), spectrum_encoder_blocks=1, spectrum_encoder_heads=4,
             )
         process = str(nested(block, "DENOISING", "PROCESS", default="remask"))
-        if process not in {"remask", "discrete_flow"}:
+        if process not in {"remask", "discrete_flow", LENGTH_DFM_PROCESS}:
             raise ValueError(f"Unknown open-vocabulary depth process: {process}")
-    if not joint and process == "discrete_flow":
+    if not joint and process in {"discrete_flow", LENGTH_DFM_PROCESS}:
         flow_config = optollama.model.DiscreteFlowConfig.from_dict(nested(block, "DENOISING", "FLOW", default={}))
         if float(train_cfg.get("RANDOM_REPLACE_PROB", 0.0)) != 0.0:
             raise ValueError("DFM requires TRAIN.RANDOM_REPLACE_PROB: 0.")
@@ -902,7 +1030,13 @@ def main() -> None:
             train_cfg.get("LOSS_ON_CORRUPTED_ONLY", False)
         ):
             raise ValueError("DFM clean-field posterior training requires unweighted cross-entropy.")
-        raw_model = optollama.model.OpenVocabularyDepthFieldDFM(model_config, flow_config).to(device)
+        if process == LENGTH_DFM_PROCESS:
+            weight = float(train_cfg.get("THICKNESS_LOSS_WEIGHT", 0.1))
+            if not math.isfinite(weight) or weight <= 0:
+                raise ValueError("THICKNESS_LOSS_WEIGHT must be finite and positive.")
+            raw_model = OpenVocabularyLengthDFM(model_config, flow_config, block.get("LENGTH")).to(device)
+        else:
+            raw_model = optollama.model.OpenVocabularyDepthFieldDFM(model_config, flow_config).to(device)
     elif not joint:
         raw_model = optollama.model.OpenVocabularyDepthFieldDiffusion(model_config).to(device)
     base_lr = float(train_cfg.get("LEARNING_RATE", 5.0e-5))
@@ -944,6 +1078,10 @@ def main() -> None:
         checkpoint_extra = blob.get("extra") or {}
         if joint and (checkpoint_extra.get(model_metadata_key) != model_config.to_dict() or "optimizer_state" not in blob):
             raise ValueError("Joint DFM resume requires a full checkpoint with the same joint architecture.")
+        if variable_length and (
+            checkpoint_extra.get(model_metadata_key) != model_config.to_dict() or "optimizer_state" not in blob
+        ):
+            raise ValueError(f"{label} resume requires a full checkpoint with the same architecture.")
         saved_process = checkpoint_extra.get("denoising_process", "remask")
         saved_flow = checkpoint_extra.get("discrete_flow_config")
         if saved_process != process or (
@@ -959,6 +1097,8 @@ def main() -> None:
             ema.load_state_dict(checkpoint_extra["ema"], raw_model)
         resume_cursor = checkpoint_extra.get("resume_cursor")
         if resume_cursor is not None:
+            if process == LENGTH_DFM_PROCESS and float(checkpoint_extra["thickness_loss_weight"]) != weight:
+                raise ValueError("Mid-epoch resume requires the same thickness loss weight.")
             if joint and float(checkpoint_extra.get("visible_material_replace_peak", 0.0)) != replacement_peak:
                 raise ValueError("Mid-epoch resume requires the same visible material replacement probability.")
             if joint and float(checkpoint_extra.get("correct_visible_material_weight", 1.0)) != visible_weight:
@@ -1007,6 +1147,13 @@ def main() -> None:
     if bool(train_cfg.get("DIAGNOSE_LOCAL_GRADIENTS", False)) and optollama.utils.is_ddp():
         gradient_diagnostic = LocalGradientDiagnostic(raw_model)
         model.register_comm_hook(gradient_diagnostic, diagnostic_allreduce)
+    if args.check_depth_memory:
+        if amp_dtype == torch.float16:
+            raise ValueError("The cap-depth memory check supports BF16 or FP32, not FP16.")
+        check_length_memory(model, raw_model, optimizer, ema, device, amp_dtype, int(cfg["TRAIN_BATCH_SIZE"]), train_cfg, rank)
+        if optollama.utils.is_ddp():
+            torch.distributed.destroy_process_group()
+        return
     global_seen = (
         int(resume_cursor["epoch_base_global_seen"])
         if resume_cursor is not None
@@ -1077,6 +1224,7 @@ def main() -> None:
                 "continuous_time": True,
                 "ema": ema.state_dict() if ema is not None else None,
                 "resume_cursor": cursor,
+                **({"thickness_loss_weight": weight} if process == LENGTH_DFM_PROCESS else {}),
                 **(
                     {
                         "visible_material_replace_peak": replacement_peak,
@@ -1163,6 +1311,7 @@ def main() -> None:
                 print(
                     f"{label} step {step:,}: val_loss={interval_val['loss']:.6f}, "
                     f"val_acc={100 * interval_val['accuracy']:.2f}%" + joint_metric_suffix(interval_val, joint)
+                    + length_metric_suffix(interval_val, process)
                 )
 
         train = run_epoch(
@@ -1248,6 +1397,7 @@ def main() -> None:
             print(
                 f"{label} epoch {epoch + 1}: val_loss={val['loss']:.6f}, val_acc={100 * val['accuracy']:.2f}%, best={best:.6f}"
                 + joint_metric_suffix(val, joint)
+                + length_metric_suffix(val, process)
             )
     if optollama.utils.is_ddp():
         torch.distributed.barrier()

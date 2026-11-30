@@ -5,6 +5,7 @@ import json
 import math
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Sequence
 
 import torch
@@ -14,6 +15,7 @@ import optollama.data
 import optollama.evaluation.simulation
 import optollama.model
 import optollama.utils
+from optollama.model.open_vocab_depth_field_length import LENGTH_DFM_PROCESS, OpenVocabularyLengthDFM
 from scripts.inference_open_layer_flow import tmm_vocabulary_for_candidates
 
 
@@ -32,6 +34,10 @@ def parse_args() -> argparse.Namespace:
         "--layer-count-mode", choices=("predicted", "reference"),
         help="Joint DFM split diagnostic: hold sampling shapes fixed and use predicted or reference counts.",
     )
+    depth = parser.add_mutually_exclusive_group()
+    depth.add_argument("--thickness-mode", choices=("predicted", "reference"),
+                       help="Length DFM: reference depth is a split diagnostic, not a deployable benchmark.")
+    depth.add_argument("--thickness-nm", type=float, help="Length DFM single-target override, on the 5 nm grid.")
     trajectory = parser.add_mutually_exclusive_group()
     trajectory.add_argument(
         "--reference-thickness", action="store_true",
@@ -340,6 +346,8 @@ def make_split_loader(
          "max_total_nm": float(nested(block, "THICKNESS", "MAX_TOTAL_NM", default=10_000.0))}
         if joint else {"dz_nm": float(grid.get("DZ_NM", 5.0)), "max_total_nm": float(grid.get("MAX_THICKNESS_NM", 10_000.0))}
     )
+    if nested(block, "DENOISING", "PROCESS") == LENGTH_DFM_PROCESS:
+        geometry["supervise_empty"] = True
     collator = collator_type(
         wavelengths_nm=wavelengths,
         catalog=catalog,
@@ -414,6 +422,26 @@ def joint_sample_runs(
     return optollama.data.layer_batch_to_runs(ids, thickness, global_ids, catalog, mask, merge_adjacent=False), counts.tolist()
 
 
+def summarize_length_timing(rows: list[dict], tmm_seconds: float) -> dict[str, Any]:
+    """Aggregate measured bucket latency independently of exact-TMM scoring."""
+    buckets: dict[int, dict[str, float | int]] = {}
+    for row in rows:
+        key = row["bucket_patches"]
+        bucket = buckets.setdefault(key, {"candidates": 0, "denoise_seconds": 0.0, "candidate_patches": 0})
+        bucket["candidates"] += row["candidates"]
+        bucket["denoise_seconds"] += row["denoise_seconds"]
+        bucket["candidate_patches"] += row["processed_patches"] * row["candidates"]
+    return {
+        "tmm_seconds": tmm_seconds,
+        "buckets": [
+            {"bucket_max_patches": key, **bucket,
+             "mean_processed_patches": bucket["candidate_patches"] / bucket["candidates"],
+             "seconds_per_candidate": bucket["denoise_seconds"] / bucket["candidates"]}
+            for key, bucket in sorted(buckets.items())
+        ],
+    }
+
+
 @torch.inference_mode()
 def evaluate_split(
     *,
@@ -459,16 +487,23 @@ def evaluate_split(
     )
 
     joint = isinstance(model, optollama.model.OpenLayerJointDFM)
+    variable_length = isinstance(model, OpenVocabularyLengthDFM)
     count_mode = args.layer_count_mode
     count_key = "applied_layer_count" if count_mode == "reference" else "predicted_layer_count"
-    thickness_mode = "reference_trajectory" if args.reference_thickness else None
+    thickness_mode = (args.thickness_mode or "predicted") if variable_length else (
+        "reference_trajectory" if args.reference_thickness else None
+    )
     material_mode = "reference_trajectory" if args.reference_materials else None
     diagnostic = {"layer_count_mode": count_mode, "checkpoint_step": checkpoint_step} if count_mode is not None else {}
     if thickness_mode is not None:
         diagnostic["thickness_mode"] = thickness_mode
     if material_mode is not None:
         diagnostic["material_mode"] = material_mode
-    process = "joint_layer_dfm" if joint else ("discrete_flow" if isinstance(model, optollama.model.OpenVocabularyDepthFieldDFM) else "remask")
+    process = LENGTH_DFM_PROCESS if variable_length else (
+        "joint_layer_dfm" if joint else ("discrete_flow" if isinstance(model, optollama.model.OpenVocabularyDepthFieldDFM) else "remask")
+    )
+    if variable_length:
+        diagnostic["checkpoint_step"] = checkpoint_step
     loader, dataset_size = make_split_loader(args, cfg, block, source_catalog, idx_to_token, eos_idx, pad_idx, msk_idx, joint=joint)
     token_materials = set(optollama.data.material_names_from_tokens(tokens))
     unsupported = sorted(set(candidate_names) - token_materials)
@@ -519,6 +554,8 @@ def evaluate_split(
     )
     records: list[dict[str, Any]] = []
     invalid_sample_indices: list[int] = []
+    timing_rows: list[dict] = []
+    tmm_seconds = 0.0
     if args.resume_output and save_path.is_file():
         previous = json.loads(save_path.read_text(encoding="utf-8"))
         if previous.get("mode") != "split" or previous.get("split") != args.split:
@@ -560,6 +597,9 @@ def evaluate_split(
             raise ValueError(f"Cannot resume {save_path}: evaluation settings changed: {changed}")
         records = list(previous.get("samples") or [])
         invalid_sample_indices = [int(value) for value in previous.get("invalid_sample_indices") or []]
+        if variable_length:
+            timing_rows = list(previous.get("length_timing_batches") or [])
+            tmm_seconds = float(previous.get("length_timing", {}).get("tmm_seconds", 0.0))
         print(f"Resuming {save_path} with {len(records):,} completed samples.")
     completed = {int(record["sample_index"]) for record in records}
     known_invalid = set(invalid_sample_indices)
@@ -611,6 +651,14 @@ def evaluate_split(
             if score_full_grid and ordered:
                 for key in (count_key, "total_thickness_nm"):
                     result["summary"]["full_grid"][key] = _distribution([row["full_grid"][key] for row in ordered])
+        if variable_length:
+            result["length_timing"] = summarize_length_timing(timing_rows, tmm_seconds)
+            result["length_timing_batches"] = timing_rows
+            for key in ("reference_thickness_nm", "best_total_thickness_nm"):
+                result["summary"][key] = _distribution([row[key] for row in ordered])
+            nonempty = [row for row in ordered if row["reference_thickness_nm"] > 0]
+            if nonempty:
+                result["summary"]["nonempty_reference"] = summarize_split_records(nonempty)
         return result
 
 
@@ -683,6 +731,7 @@ def evaluate_split(
         runs_by_target: list[list[list[dict[str, float | str]]]] = [[] for _ in range(batch_size)]
         counts_by_target: list[list[int]] = [[] for _ in range(batch_size)]
         reference_counts = batch["layer_mask"].sum(dim=1) if count_mode == "reference" else None
+        reference_bins = (batch["clean_fields"] != model.void_id).sum(dim=1) if variable_length else None
 
         for mc_start in range(0, args.mc_samples, mc_batch):
             count = min(mc_batch, args.mc_samples - mc_start)
@@ -708,6 +757,10 @@ def evaluate_split(
                 if args.reference_materials:
                     settings["reference_material_ids"] = _repeat_rows(batch["material_targets"], count, device)
                 chunk_runs, counts = joint_sample_runs(model, catalog, settings)
+            elif variable_length:
+                applied = _repeat_rows(reference_bins, count, device) if thickness_mode == "reference" else None
+                fields = model.sample(**settings, lengths=applied, timing=timing_rows).cpu()
+                chunk_runs = local_fields_to_runs(fields, candidate_names, void_id=model.void_id, dz_nm=dz_nm)
             else:
                 fields = model.sample(**settings, remask_strategy=remask, corruption_config=corruption).cpu()
                 chunk_runs = local_fields_to_runs(fields, candidate_names, void_id=model_config.max_candidates, dz_nm=dz_nm)
@@ -715,6 +768,7 @@ def evaluate_split(
                 runs_by_target[row].extend(chunk_runs[row * count : (row + 1) * count])
                 if joint:
                     counts_by_target[row].extend(counts[row * count : (row + 1) * count])
+            started = perf_counter() if variable_length else 0.0
             predicted = optollama.evaluation.simulation.simulate_material_runs(
                 chunk_runs,
                 tmm_ctx,
@@ -723,12 +777,15 @@ def evaluate_split(
                 pad=pad_idx,
                 msk=msk_idx,
             ).cpu().reshape(batch_size, count, 3, -1)
+            if variable_length:
+                tmm_seconds += perf_counter() - started
             absolute_error = (predicted - target_rat.unsqueeze(1)).abs()
             mae_chunks.append(absolute_error.mean(dim=(2, 3)))
             channel_mae_chunks.append(absolute_error.mean(dim=3))
             if args.record_spectra:
                 predicted_chunks.append(predicted)
             if full_tmm_ctx is not None and full_target_rat is not None:
+                started = perf_counter() if variable_length else 0.0
                 full_predicted = optollama.evaluation.simulation.simulate_material_runs(
                     chunk_runs,
                     full_tmm_ctx,
@@ -737,6 +794,8 @@ def evaluate_split(
                     pad=pad_idx,
                     msk=msk_idx,
                 ).cpu().reshape(batch_size, count, 3, -1)
+                if variable_length:
+                    tmm_seconds += perf_counter() - started
                 full_error = (full_predicted - full_target_rat.unsqueeze(1)).abs()
                 full_mae_chunks.append(full_error.mean(dim=(2, 3)))
                 full_channel_mae_chunks.append(full_error.mean(dim=3))
@@ -781,6 +840,13 @@ def evaluate_split(
                     best_total_thickness_nm=sum(float(layer["thickness_nm"]) for layer in selected_runs),
                 )
                 record[count_key] = counts_by_target[row][best_index]
+            if variable_length:
+                thicknesses = [sum(layer["thickness_nm"] for layer in runs) for runs in runs_by_target[row]]
+                record.update(
+                    reference_thickness_nm=float(reference_bins[row]) * dz_nm,
+                    candidate_total_thickness_nm=thicknesses,
+                    best_total_thickness_nm=thicknesses[best_index],
+                )
             if predicted_grid is not None:
                 record["target_spectra"] = target_rat[row].tolist()
                 record["best_pred_spectra"] = predicted_grid[row, best_index].tolist()
@@ -808,6 +874,10 @@ def evaluate_split(
                     full_record[count_key] = counts_by_target[row][full_best_index]
                     if args.record_fields:
                         full_record["best_field_runs"] = full_run
+                if variable_length:
+                    full_record["total_thickness_nm"] = record["candidate_total_thickness_nm"][full_best_index]
+                    if args.record_fields:
+                        full_record["best_field_runs"] = runs_by_target[row][full_best_index]
                 record["full_grid"] = full_record
             records.append(record)
             completed.add(sample_index)
@@ -822,6 +892,16 @@ def evaluate_split(
         raise RuntimeError(f"The {args.split!r} split contained no valid samples to score.")
     summary = final_payload["summary"]["rat_mae"]
     print(f"Saved {len(records):,} exact-TMM split results -> {save_path}")
+    if variable_length:
+        print(f"Evaluated {len(records):,}/{dataset_size:,} targets ({thickness_mode} thickness).")
+        profile = final_payload["length_timing"]
+        for bucket in profile["buckets"]:
+            print(
+                f"Depth bucket <= {bucket['bucket_max_patches']} patches: "
+                f"{bucket['mean_processed_patches']:.1f} mean processed patches, "
+                f"{bucket['seconds_per_candidate']:.4f} s/candidate ({bucket['candidates']} candidates)."
+            )
+        print(f"Exact TMM time (query and full grid): {profile['tmm_seconds']:.3f} s.")
     if joint:
         joint_summary = final_payload["summary"]
         layer_summary = joint_summary.get("full_grid", joint_summary)
@@ -866,8 +946,17 @@ def main() -> None:
     if args.reference_materials and args.layer_count_mode != "reference":
         raise ValueError("--reference-materials requires --layer-count-mode reference.")
     block = cfg.get("OPEN_LAYER_DFM_JOINT" if joint else "OPEN_VOCAB_DEPTH_FIELD") or {}
+    variable_length = not joint and nested(block, "DENOISING", "PROCESS") == LENGTH_DFM_PROCESS
+    if not variable_length and (args.thickness_mode is not None or args.thickness_nm is not None):
+        raise ValueError("Thickness inference options require a length DFM config.")
+    if args.thickness_nm is not None and args.split is not None:
+        raise ValueError("--thickness-nm is a single-target override.")
+    if args.thickness_mode == "reference" and args.split is None:
+        raise ValueError("Reference thickness is only available for split diagnostics.")
+    if variable_length and args.remask_strategy not in (None, "random"):
+        raise ValueError("Length DFM does not use a remasking strategy.")
     if args.mc_samples is None:
-        args.mc_samples = int(nested(block, "EVAL", "MC_SAMPLES", default=4)) if joint else 10
+        args.mc_samples = int(nested(block, "EVAL", "MC_SAMPLES", default=4)) if joint or variable_length else 10
     wavelengths = torch.arange(
         int(cfg["WAVELENGTH_MIN"]), int(cfg["WAVELENGTH_MAX"]) + 1, int(cfg["WAVELENGTH_STEPS"]), dtype=torch.float32
     )
@@ -907,17 +996,20 @@ def main() -> None:
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     if joint:
         model = optollama.model.OpenLayerJointDFM(model_config).to(device).eval()
-    elif process == "discrete_flow":
+    elif process in {"discrete_flow", LENGTH_DFM_PROCESS}:
         flow_config = optollama.model.DiscreteFlowConfig.from_dict(nested(block, "DENOISING", "FLOW", default={}))
         saved_flow = extra.get("discrete_flow_config")
         if not isinstance(saved_flow, dict) or optollama.model.DiscreteFlowConfig.from_dict(saved_flow) != flow_config:
             raise ValueError("Config discrete-flow source differs from checkpoint metadata.")
-        model = optollama.model.OpenVocabularyDepthFieldDFM(model_config, flow_config).to(device).eval()
+        model = (
+            OpenVocabularyLengthDFM(model_config, flow_config, block.get("LENGTH")) if variable_length
+            else optollama.model.OpenVocabularyDepthFieldDFM(model_config, flow_config)
+        ).to(device).eval()
     elif process == "remask":
         model = optollama.model.OpenVocabularyDepthFieldDiffusion(model_config).to(device).eval()
     else:
         raise ValueError(f"Unknown open-vocabulary depth process: {process}")
-    if joint:
+    if joint or variable_length:
         model.load_state_dict(blob["model_state"], strict=True)
     else:
         optollama.utils.load_checkpoint(args.checkpoint, model, map_location="cpu")
@@ -988,6 +1080,12 @@ def main() -> None:
         return
 
     target_path = Path(args.target or cfg["TARGET"])
+    fixed_bins = None
+    if args.thickness_nm is not None:
+        cells = args.thickness_nm / dz_nm
+        if not math.isfinite(cells) or not 0 <= cells <= model_config.depth_bins or not math.isclose(cells, round(cells)):
+            raise ValueError(f"--thickness-nm must lie on the {dz_nm:g} nm grid within the configured thickness cap.")
+        fixed_bins = round(cells)
     target_rat, target_wavelengths = optollama.data.load_open_layer_target(target_path, wavelengths)
     query_bands = parse_query_bands(args.query_bands)
     if joint or model_config.query_spectrum:
@@ -1012,6 +1110,8 @@ def main() -> None:
     mc_batch = max(1, int(args.mc_batch_size or args.mc_samples))
     all_runs: list[list[dict[str, float | str]]] = []
     all_counts: list[int] = []
+    timing_rows: list[dict] = []
+    tmm_seconds = 0.0
     for start in range(0, args.mc_samples, mc_batch):
         count = min(mc_batch, args.mc_samples - start)
         settings = dict(
@@ -1030,16 +1130,20 @@ def main() -> None:
             runs, counts = joint_sample_runs(model, catalog, settings)
             all_runs.extend(runs)
             all_counts.extend(counts)
+        elif variable_length:
+            lengths = torch.full((count,), fixed_bins, dtype=torch.long, device=device) if fixed_bins is not None else None
+            fields = model.sample(**settings, lengths=lengths, timing=timing_rows).cpu()
+            all_runs.extend(local_fields_to_runs(fields, candidate_names, void_id=model.void_id, dz_nm=dz_nm))
         else:
             fields = model.sample(**settings, remask_strategy=remask, corruption_config=corruption).cpu()
             all_runs.extend(local_fields_to_runs(fields, candidate_names, void_id=model.void_id, dz_nm=dz_nm))
 
     token_materials = optollama.data.material_names_from_tokens(tokens)
-    can_simulate = joint or set(candidate_names).issubset(token_materials)
+    can_simulate = joint or variable_length or set(candidate_names).issubset(token_materials)
     predicted_rat: torch.Tensor | None = None
     mae: torch.Tensor | None = None
     if can_simulate:
-        if joint:
+        if joint or variable_length:
             # Keep special-token IDs but do not require unused optical constants in an override directory.
             selected_names = set(candidate_names)
             pad_token = idx_to_token[pad_idx]
@@ -1063,6 +1167,7 @@ def main() -> None:
             "THICKNESS_JITTER_NM": 0.0,
         }
         tmm_ctx = optollama.evaluation.simulation.TMMContext.make(cfg, idx_to_token, device)
+        started = perf_counter() if variable_length else 0.0
         predicted_rat = optollama.evaluation.simulation.simulate_material_runs(
             all_runs,
             tmm_ctx,
@@ -1071,6 +1176,8 @@ def main() -> None:
             pad=pad_idx,
             msk=msk_idx,
         ).cpu()
+        if variable_length:
+            tmm_seconds = perf_counter() - started
         mae = (predicted_rat - target_rat.unsqueeze(0)).abs().mean(dim=(1, 2))
 
     target_dir = Path(block.get("OUT_DIR") or cfg["OUTPUT_PATH"]) / target_path.stem
@@ -1082,6 +1189,8 @@ def main() -> None:
         if joint:
             record.update(predicted_layer_count=all_counts[index], physical_layer_count=len(runs),
                           total_thickness_nm=sum(float(run["thickness_nm"]) for run in runs))
+        if variable_length:
+            record["total_thickness_nm"] = sum(float(run["thickness_nm"]) for run in runs)
         if predicted_rat is not None and mae is not None:
             record["mae"] = float(mae[index])
             record["pred_spectra"] = predicted_rat[index].tolist()
@@ -1089,7 +1198,7 @@ def main() -> None:
     payload = {
         "checkpoint": str(args.checkpoint),
         "denoising_process": process,
-        "discrete_flow_source": model.flow_config.to_dict() if process == "discrete_flow" else None,
+        "discrete_flow_source": model.flow_config.to_dict() if process in {"discrete_flow", LENGTH_DFM_PROCESS} else None,
         "target": str(target_path),
         "continuous_time": True,
         "sampling_steps": steps,
@@ -1101,6 +1210,12 @@ def main() -> None:
         "target_spectra": target_rat.tolist(),
         "samples": records,
     }
+    if variable_length:
+        payload.update(
+            thickness_mode="fixed" if fixed_bins is not None else "predicted",
+            checkpoint_step=extra.get("global_optimizer_steps"),
+            length_timing=summarize_length_timing(timing_rows, tmm_seconds),
+        )
     save_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     label = "joint layer DFM" if joint else "open-vocabulary depth-field"
     print(f"Saved {len(records)} {label} samples -> {save_path}")

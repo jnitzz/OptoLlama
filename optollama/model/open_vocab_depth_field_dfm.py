@@ -113,6 +113,7 @@ class OpenVocabularyDepthFieldDFM(OpenVocabularyDepthFieldDiffusion):
         *,
         deterministic: bool = False,
         generator: torch.Generator | None = None,
+        depth_bins: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
         """Return a candidate-valid source and its patch-aligned block IDs."""
         if candidate_mask.ndim != 2 or candidate_mask.shape[1] != self.max_candidates:
@@ -140,12 +141,18 @@ class OpenVocabularyDepthFieldDFM(OpenVocabularyDepthFieldDiffusion):
                 min_patches, max_patches + 1, (batch_size, 1), device=device, generator=generator
             )
             offset = (torch.rand((batch_size, 1), device=device, generator=generator) * block_width).long()
-        patch_positions = torch.arange(self.depth_bins, device=device).div(patch_size, rounding_mode="floor")
+        bins = self.depth_bins if depth_bins is None else depth_bins
+        patch_positions = torch.arange(bins, device=device).div(patch_size, rounding_mode="floor")
         block_ids = (patch_positions[None, :] + offset).div(block_width, rounding_mode="floor")
         block_count = (
             self._multiscale_block_count if self.flow_config.block_ranges
             else self.depth_bins // self.flow_config.block_min_bins + 1
         )
+        if depth_bins is not None:
+            min_width = self.flow_config.block_min_bins
+            if self.flow_config.block_ranges:
+                min_width = min(lo for (lo, _), prob in zip(self.flow_config.block_ranges, self.flow_config.block_scale_probs, strict=True) if prob > 0)
+            block_count = (bins + min_width - 2 * patch_size) // min_width + 1
         if self.mask_only_source:
             return torch.full_like(block_ids, self.mask_id), block_ids, block_count
         if deterministic:

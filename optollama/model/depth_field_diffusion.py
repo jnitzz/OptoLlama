@@ -515,15 +515,36 @@ class InterleavedDepthConvBlock(nn.Module):
         )
         self.residual_scale = nn.Parameter(torch.tensor(float(residual_init)))
 
+    @staticmethod
+    def _masked_norm(x: torch.Tensor, norm: nn.GroupNorm, valid: torch.Tensor) -> torch.Tensor:
+        grouped = x.float().unflatten(1, (norm.num_groups, -1))
+        weight = valid[:, None]
+        count = (valid.sum(-1, keepdim=True) * grouped.shape[2]).clamp_min(1)[:, None]
+        mean = grouped.masked_fill(~weight, 0).sum((2, 3), keepdim=True) / count
+        centered = (grouped - mean).masked_fill(~weight, 0)
+        variance = centered.square().sum((2, 3), keepdim=True) / count
+        h = (centered * (variance + norm.eps).rsqrt()).flatten(1, 2).to(x.dtype)
+        return (h * norm.weight.to(x.dtype)[None, :, None] + norm.bias.to(x.dtype)[None, :, None]).masked_fill(~valid, 0)
+
     def forward(
         self,
         depth_tokens: torch.Tensor,
         time_condition: torch.Tensor,
         spectrum_condition: torch.Tensor,
+        patch_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Refine transformer states while preserving their global residual path."""
         target_length = int(depth_tokens.size(1))
         x = depth_tokens.transpose(1, 2).contiguous()
+        if patch_mask is not None:
+            valid = patch_mask[:, None]
+            h = self.conv1(functional.silu(self._masked_norm(x, self.norm1, valid)))
+            h = _match_depth_length(h, target_length) + time_condition.unsqueeze(-1) + spectrum_condition.unsqueeze(-1)
+            h = self.conv2(self.dropout(functional.silu(self._masked_norm(h, self.norm2, valid))))
+            h = _match_depth_length(h, target_length).masked_fill(~valid, 0)
+            return (depth_tokens + self.residual_scale.to(dtype=h.dtype) * h.transpose(1, 2)).masked_fill(
+                ~patch_mask[:, :, None], 0
+            )
         h = self.conv1(functional.silu(self.norm1(x)))
         h = _match_depth_length(h, target_length)
         h = h + time_condition.unsqueeze(-1) + spectrum_condition.unsqueeze(-1)
@@ -622,7 +643,10 @@ class DepthFieldOptoLlamaBlock(nn.Module):
         self.dropout = nn.Dropout(float(dropout))
         self.fp32_attention = False
 
-    def forward(self, depth_tokens: torch.Tensor, spectrum_tokens: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, depth_tokens: torch.Tensor, spectrum_tokens: torch.Tensor, cond: torch.Tensor,
+        depth_padding_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Apply spectrum cross-attention, depth self-attention, and FFN."""
         residual = depth_tokens
         h = self.norm1(depth_tokens, cond)
@@ -634,7 +658,7 @@ class DepthFieldOptoLlamaBlock(nn.Module):
 
         residual = depth_tokens
         h = self.norm2(depth_tokens, cond)
-        h, _ = attention_forward(self.self_attn, h, h, h, fp32=self.fp32_attention)
+        h, _ = attention_forward(self.self_attn, h, h, h, fp32=self.fp32_attention, key_padding_mask=depth_padding_mask)
         h = h * (1.0 + self.to_alpha2(cond).unsqueeze(1))
         depth_tokens = residual + h
 
