@@ -133,7 +133,8 @@ def test_predicted_length_head_controls_sampling(example):
     assert (empty == model.void_id).all()
 
 
-def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch):
+@pytest.mark.parametrize("grouping", ["off", "on", "resume"])
+def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch, grouping):
     """Resume mid-epoch bit exactly and exercise all three inference modes with TMM."""
     data = tmp_path / "data"
     (data / "materials").mkdir(parents=True)
@@ -203,6 +204,8 @@ def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch):
                 "CHECKPOINT_EVERY_STEPS": 1,
                 "CONDITION_DROPOUT_PROB": 0.1,
                 "THICKNESS_LOSS_WEIGHT": 0.1,
+                "FP32_MATMUL_PRECISION": "high",
+                "THICKNESS_GROUPING": {"ENABLED": grouping == "on", "WINDOW_BATCHES": 3},
                 "EMA": {"UPDATE_EVERY_STEPS": 1},
             },
         },
@@ -225,12 +228,24 @@ def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch):
         trainer.main()
     last = output / "open-vocab-depth-last.pt"
     before = torch.load(last, weights_only=False)
+    if grouping == "resume":
+        config["OPEN_VOCAB_DEPTH_FIELD"]["TRAIN"]["THICKNESS_GROUPING"]["ENABLED"] = True
+        config_path.write_text(json.dumps(config), encoding="utf-8")
     monkeypatch.setattr(sys, "argv", [*train_args, "--resume", str(saved[0])])
     trainer.main()
     after = torch.load(last, weights_only=False)
     assert before["extra"]["global_optimizer_steps"] == after["extra"]["global_optimizer_steps"] == 2
+    assert after["extra"]["fp32_matmul_precision"] == "high"
     assert after["extra"]["history"][0]["train"]["samples"] == 4
+    active = torch.load(output / "open-vocab-depth-progress.pt", weights_only=False)["extra"]["resume_cursor"]
+    if grouping == "off":
+        assert "thickness_grouping" not in active
+    else:
+        assert active["thickness_grouping"]["start_batch"] == (1 if grouping == "resume" else 0)
     for key, value in before["model_state"].items():
+        if grouping == "resume":
+            # Changing the unread order preserves coverage, not bitwise training results.
+            break
         torch.testing.assert_close(after["model_state"][key], value, rtol=0, atol=0)
         torch.testing.assert_close(after["extra"]["ema"]["shadow"][key], before["extra"]["ema"]["shadow"][key], rtol=0, atol=0)
 
@@ -248,6 +263,10 @@ def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch):
         "2",
         "--record-fields",
         "--record-spectra",
+        "--tmm-device",
+        "cpu",
+        "--fp32-matmul-precision",
+        "highest",
     ]
     for mode in ("reference", "predicted"):
         report = tmp_path / f"{mode}.json"
@@ -259,6 +278,7 @@ def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch):
         inference.main()
         payload = json.loads(report.read_text())
         assert payload["thickness_mode"] == mode
+        assert payload["execution_profile"] == {"model_device": "cpu", "tmm_device": "cpu", "fp32_matmul_precision": "highest"}
         assert payload["summary"]["num_samples"] == 4
         for sample in payload["samples"]:
             assert sample["full_grid"]["best_mae"] >= 0
@@ -270,4 +290,5 @@ def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch):
     inference.main()
     payload = json.loads(report.read_text())
     assert payload["thickness_mode"] == "fixed"
+    assert payload["execution_profile"]["tmm_device"] == "cpu"
     assert all(row["total_thickness_nm"] == 25 and row["mae"] >= 0 for row in payload["samples"])

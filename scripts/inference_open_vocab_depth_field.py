@@ -71,6 +71,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--deterministic", action="store_true")
     parser.add_argument("--remask-strategy", choices=("random", "confidence"), default=None)
     parser.add_argument("--device", default=None)
+    parser.add_argument("--tmm-device", default=None, help="Override the device for exact TMM only (for example, cpu).")
+    parser.add_argument(
+        "--fp32-matmul-precision", choices=("highest", "high"), default=None,
+        help="Permit TF32-capable model matmuls with 'high'; the complex128 TMM solver is unchanged.",
+    )
     parser.add_argument("--save", default=None)
     parser.add_argument(
         "--record-spectra",
@@ -442,6 +447,19 @@ def summarize_length_timing(rows: list[dict], tmm_seconds: float) -> dict[str, A
     }
 
 
+def execution_profile(args: argparse.Namespace, device: torch.device) -> dict[str, Any]:
+    """Record opt-in compute settings and keep older result files compatible."""
+    if args.tmm_device is None and args.fp32_matmul_precision is None:
+        return {}
+    return {
+        "execution_profile": {
+            "model_device": str(device),
+            "tmm_device": str(args.tmm_device or device),
+            "fp32_matmul_precision": torch.get_float32_matmul_precision(),
+        }
+    }
+
+
 @torch.inference_mode()
 def evaluate_split(
     *,
@@ -495,6 +513,8 @@ def evaluate_split(
     )
     material_mode = "reference_trajectory" if args.reference_materials else None
     diagnostic = {"layer_count_mode": count_mode, "checkpoint_step": checkpoint_step} if count_mode is not None else {}
+    diagnostic.update(execution_profile(args, device))
+    tmm_device = torch.device(args.tmm_device or device)
     if thickness_mode is not None:
         diagnostic["thickness_mode"] = thickness_mode
     if material_mode is not None:
@@ -537,14 +557,14 @@ def evaluate_split(
         if key not in query_cache:
             curves = catalog.interpolate(query_wavelengths, coverage_tolerance_nm=coverage_tolerance)
             cfg["WAVELENGTHS"] = query_wavelengths
-            context = optollama.evaluation.simulation.TMMContext.make(cfg, idx_to_token, device)
+            context = optollama.evaluation.simulation.TMMContext.make(cfg, idx_to_token, tmm_device)
             query_cache[key] = (curves, context)
         return query_cache[key]
 
     full_tmm_ctx = None
     if score_full_grid:
         cfg["WAVELENGTHS"] = wavelengths
-        full_tmm_ctx = optollama.evaluation.simulation.TMMContext.make(cfg, idx_to_token, device)
+        full_tmm_ctx = optollama.evaluation.simulation.TMMContext.make(cfg, idx_to_token, tmm_device)
 
     output_dir = Path(block.get("OUT_DIR") or cfg["OUTPUT_PATH"])
     save_path = (
@@ -583,6 +603,7 @@ def evaluate_split(
             "layer_count_mode": count_mode,
             "thickness_mode": thickness_mode,
             "material_mode": material_mode,
+            "execution_profile": diagnostic.get("execution_profile"),
             **diagnostic,
         }
         if coordinate_query:
@@ -962,6 +983,8 @@ def main() -> None:
     )
     cfg["WAVELENGTHS"] = wavelengths
     seed = int(args.seed if args.seed is not None else cfg.get("SEED", 0))
+    if args.fp32_matmul_precision is not None:
+        torch.set_float32_matmul_precision(args.fp32_matmul_precision)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
@@ -1166,7 +1189,7 @@ def main() -> None:
             "JITTER_REALIZATIONS": 1,
             "THICKNESS_JITTER_NM": 0.0,
         }
-        tmm_ctx = optollama.evaluation.simulation.TMMContext.make(cfg, idx_to_token, device)
+        tmm_ctx = optollama.evaluation.simulation.TMMContext.make(cfg, idx_to_token, torch.device(args.tmm_device or device))
         started = perf_counter() if variable_length else 0.0
         predicted_rat = optollama.evaluation.simulation.simulate_material_runs(
             all_runs,
@@ -1209,6 +1232,7 @@ def main() -> None:
         "query_bands": [list(band) for band in query_bands] if query_bands else None,
         "target_spectra": target_rat.tolist(),
         "samples": records,
+        **execution_profile(args, device),
     }
     if variable_length:
         payload.update(

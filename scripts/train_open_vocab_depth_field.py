@@ -19,6 +19,8 @@ import tqdm  # type: ignore[import-untyped]
 import optollama.data
 import optollama.model
 import optollama.utils
+from optollama.data.depth_field import depth_bins_for
+from optollama.data.thickness_grouping import ThicknessGroupedSpectraDataset, thickness_token_bins
 from optollama.model.open_vocab_depth_field_length import LENGTH_DFM_PROCESS, OpenVocabularyLengthDFM, active_bins
 from scripts.train_open_layer_flow import (
     autocast_context,
@@ -957,12 +959,16 @@ def main() -> None:
     device = torch.device(args.device or setup_device)
     if args.check_depth_memory and device.type != "cuda":
         raise ValueError("--check-depth-memory requires CUDA.")
+    strict_attention = (joint or variable_length) and nested(block, "MODEL", "FP32_ATTENTION", default=True)
+    matmul_precision = str(train_cfg.get("FP32_MATMUL_PRECISION", "highest" if strict_attention else "high"))
+    if matmul_precision not in {"highest", "high"}:
+        raise ValueError("TRAIN.FP32_MATMUL_PRECISION must be 'highest' or 'high'.")
     if device.type == "cuda":
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = not variable_length
-        torch.set_float32_matmul_precision(
-            "highest" if (joint or variable_length) and nested(block, "MODEL", "FP32_ATTENTION", default=True) else "high"
-        )
+        torch.set_float32_matmul_precision(matmul_precision)
+        if variable_length and rank == 0:
+            print(f"FP32 matmul precision: {matmul_precision}")
     tokens, token_to_idx, idx_to_token, _, _, _, eos_idx, pad_idx, msk_idx = optollama.data.init_tokens(cfg["TOKENS_PATH"])
     material_names = optollama.data.material_names_from_tokens(tokens)
     catalog = optollama.data.load_material_catalog(cfg["MATERIALS_PATH"], material_names)
@@ -982,6 +988,26 @@ def main() -> None:
     train_dataset, train_loader = make_loader(
         cfg, split="train", collator=train_collator, subset_n=train_n, rank=rank, world_size=world
     )
+    grouping_cfg = train_cfg.get("THICKNESS_GROUPING") or {}
+    grouped = None
+    if bool(grouping_cfg.get("ENABLED", False)):
+        if not variable_length or not isinstance(train_dataset, optollama.data.ShardedSpectraDataset):
+            raise ValueError("Thickness grouping requires Length Patch4 DFM with sharded training data.")
+        grid = block.get("GRID") or {}
+        dz = float(grid.get("DZ_NM", 5.0))
+        grouped = ThicknessGroupedSpectraDataset(
+            train_dataset,
+            batch_size=int(cfg["TRAIN_BATCH_SIZE"]),
+            window_batches=int(grouping_cfg.get("WINDOW_BATCHES", 32)),
+            token_bins=thickness_token_bins(idx_to_token, dz),
+            eos_idx=eos_idx,
+            max_bins=depth_bins_for(max_thickness_nm=float(grid.get("MAX_THICKNESS_NM", 10_000.0)), dz_nm=dz),
+        )
+        train_dataset = grouped
+        train_loader = torch.utils.data.DataLoader(
+            grouped, batch_size=grouped.batch_size, num_workers=0,
+            pin_memory=train_loader.pin_memory, drop_last=True, collate_fn=train_collator,
+        )
     _, val_loader = make_loader(cfg, split="test", collator=val_collator, subset_n=val_n, rank=rank, world_size=world)
     if joint or variable_length:
         if len(train_loader) * int(cfg["TRAIN_BATCH_SIZE"]) * world != train_n:
@@ -1066,6 +1092,7 @@ def main() -> None:
     step_evaluations: list[dict[str, Any]] = []
     resume_cursor: dict[str, Any] | None = None
     rank_resume_state: dict[str, Any] | None = None
+    grouping_start = 0
     ema_cfg = train_cfg.get("EMA") or {}
     ema = ModelEma(raw_model, float(ema_cfg.get("DECAY", 0.9998))) if bool(ema_cfg.get("ENABLED", True)) else None
     resume = args.resume or nested(cfg, "CHECKPOINT", "RESUME")
@@ -1115,6 +1142,14 @@ def main() -> None:
                 if resume_cursor.get(key) != value:
                     raise ValueError(f"Mid-epoch resume requires unchanged {key}: {resume_cursor.get(key)!r} != {value!r}")
             start_epoch = int(resume_cursor["epoch"])
+            grouping_state = resume_cursor.get("thickness_grouping")
+            if grouping_state is not None:
+                if grouped is None or grouping_state["policy"] != grouped.policy:
+                    raise ValueError("Grouped mid-epoch resume requires the saved thickness grouping policy.")
+                grouping_start = int(grouping_state["start_batch"])
+            elif grouped is not None:
+                # The old checkpoint used raw order: regroup only its unread suffix.
+                grouping_start = int(resume_cursor["next_batch"])
             rank_resume_state = resume_cursor["rank_states"][rank]
             train_collator.calls = int(rank_resume_state["rng"]["train_collator_calls"])
             val_collator.calls = int(rank_resume_state["rng"]["val_collator_calls"])
@@ -1203,9 +1238,13 @@ def main() -> None:
             f"local_gradient_diagnostics={gradient_diagnostic is not None}, "
             f"checkpoint_every={checkpoint_every_steps or 'epoch'}"
         )
+        if grouped is not None:
+            print(f"Thickness grouping: {grouped.window_batches} batches/window, starting at raw batch {grouping_start:,}.")
     best = min((float(item["val"]["loss"]) for item in history), default=math.inf)
     for epoch in range(start_epoch, epochs):
-        if hasattr(train_dataset, "set_epoch"):
+        if grouped is not None:
+            grouped.set_epoch(epoch, start_batch=grouping_start if rank_resume_state is not None else 0)
+        elif hasattr(train_dataset, "set_epoch"):
             train_dataset.set_epoch(epoch)
         if rank_resume_state is not None:
             train_dataset.set_resume_batch(int(rank_resume_state["next_batch"]), int(cfg["TRAIN_BATCH_SIZE"]))
@@ -1224,7 +1263,10 @@ def main() -> None:
                 "continuous_time": True,
                 "ema": ema.state_dict() if ema is not None else None,
                 "resume_cursor": cursor,
-                **({"thickness_loss_weight": weight} if process == LENGTH_DFM_PROCESS else {}),
+                **(
+                    {"thickness_loss_weight": weight, "fp32_matmul_precision": matmul_precision}
+                    if process == LENGTH_DFM_PROCESS else {}
+                ),
                 **(
                     {
                         "visible_material_replace_peak": replacement_peak,
@@ -1253,6 +1295,8 @@ def main() -> None:
                 "dataset_paths": [str(path) for path in train_dataset.paths],
                 "rank_states": rank_states,
             }
+            if grouped is not None:
+                cursor["thickness_grouping"] = {"policy": grouped.policy, "start_batch": grouped.start_batch}
             save_error = None
             if rank == 0:
                 try:
