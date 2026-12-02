@@ -21,7 +21,13 @@ import optollama.model
 import optollama.utils
 from optollama.data.depth_field import depth_bins_for
 from optollama.data.thickness_grouping import ThicknessGroupedSpectraDataset, thickness_token_bins
-from optollama.model.open_vocab_depth_field_length import LENGTH_DFM_PROCESS, OpenVocabularyLengthDFM, active_bins
+from optollama.model.open_vocab_depth_field_length import (
+    LENGTH_DFM_PROCESSES,
+    REVISABLE_LENGTH_DFM_PROCESS,
+    OpenVocabularyLengthDFM,
+    OpenVocabularyRevisableLengthDFM,
+    active_bins,
+)
 from scripts.train_open_layer_flow import (
     autocast_context,
     make_loader,
@@ -236,7 +242,7 @@ def make_collator(
          "max_total_nm": float(nested(block, "THICKNESS", "MAX_TOTAL_NM", default=10_000.0))}
         if joint else {"dz_nm": float(grid.get("DZ_NM", 5.0)), "max_total_nm": float(grid.get("MAX_THICKNESS_NM", 10_000.0))}
     )
-    if nested(block, "DENOISING", "PROCESS") == LENGTH_DFM_PROCESS:
+    if nested(block, "DENOISING", "PROCESS") in LENGTH_DFM_PROCESSES:
         geometry["supervise_empty"] = True
     return collator_type(
         wavelengths_nm=wavelengths,
@@ -404,16 +410,18 @@ def compute_joint_loss(
 def compute_length_loss(
     model: torch.nn.Module, core: OpenVocabularyLengthDFM, batch: dict[str, torch.Tensor], train_cfg: dict[str, Any]
 ) -> dict[str, torch.Tensor]:
-    """Supervise the conditional length posterior and the clean labels on the occupied prefix."""
+    """Supervise the length prior and clean endpoint labels within each row's capacity."""
     valid_rows = batch["sample_mask"]
     full_fields = batch["clean_fields"]
     lengths = (full_fields != core.void_id).sum(1).masked_fill(~valid_rows, 0)
+    hints = core.training_length_hints(lengths) if model.training else lengths
+    capacity = core.depth_capacity(hints).masked_fill(~valid_rows, 0)
     patch = core.depth_patch_size
-    width = max(patch, ((int(lengths.max()) + patch - 1) // patch) * patch)
+    width = max(patch, ((int(capacity.max()) + patch - 1) // patch) * patch)
     clean = full_fields[:, :width].contiguous()
-    active = active_bins(lengths, width)
+    active = active_bins(capacity, width)
     times = torch.rand(len(lengths), device=clean.device)
-    noised, corrupted = core.corrupt_prefix(clean, lengths, times, batch["candidate_mask"])
+    noised, corrupted = core.corrupt_prefix(clean, capacity, times, batch["candidate_mask"])
     spectra = batch["target_spectrum"].transpose(1, 2)
     dropout = float(train_cfg.get("CONDITION_DROPOUT_PROB", 0.0)) if model.training else 0.0
     dropped_spectra, dropped = optollama.model.drop_spectrum_condition(spectra, dropout)
@@ -421,7 +429,7 @@ def compute_length_loss(
         spectra,
         noised,
         times,
-        lengths=lengths,
+        lengths=hints,
         wavelengths_nm=batch["wavelengths_nm"],
         candidate_nk=batch["candidate_nk"],
         candidate_mask=batch["candidate_mask"],
@@ -447,7 +455,16 @@ def compute_length_loss(
             material_sum / global_bins + float(train_cfg.get("THICKNESS_LOSS_WEIGHT", 0.1)) * length_sum / global_rows
         )
         objective = global_loss + (objective - global_loss).detach()
-    correct = logits.argmax(-1) == clean
+    prediction = logits.argmax(-1)
+    correct = prediction == clean
+    revision_metrics = {}
+    if isinstance(core, OpenVocabularyRevisableLengthDFM):
+        tail = active & (clean == core.void_id)
+        occupied = active & ~tail
+        revision_metrics = {
+            "void_accuracy": (correct & tail).sum() / tail.sum().clamp_min(1),
+            "false_void_rate": ((prediction == core.void_id) & occupied).sum() / occupied.sum().clamp_min(1),
+        }
     return {
         "loss": objective,
         "material_loss": material,
@@ -458,6 +475,7 @@ def compute_length_loss(
         "noise_probability": core.noise_probability(times).mean(),
         "corrupted_fraction": corrupted.sum() / bins,
         "condition_dropped": dropped.float().mean(),
+        **revision_metrics,
     }
 
 
@@ -604,6 +622,8 @@ def run_epoch(
         keys += ("material_loss", "thickness_loss", "count_loss", "count_accuracy")
     elif variable_length:
         keys += ("material_loss", "thickness_loss", "thickness_mae_bins")
+        if isinstance(core, OpenVocabularyRevisableLengthDFM):
+            keys += ("void_accuracy", "false_void_rate")
     replacement_generator = None
     if training and joint and float(train_cfg.get("VISIBLE_MATERIAL_REPLACE_PEAK", 0.0)) > 0:
         replacement_generator = torch.Generator(device=device)
@@ -790,6 +810,7 @@ def run_epoch(
                 **({key: f"{running[key]:.4f}" for key in ("material_loss", "thickness_loss", "thickness_mae_bins")}
                    if variable_length else {}),
                 **{key: f"{running[key]:.1%}" for key in ("wrong_visible_fraction", "wrong_visible_accuracy") if key in running},
+                **{key: f"{running[key]:.1%}" for key in ("void_accuracy", "false_void_rate") if key in running},
             )
         if (
             training
@@ -865,11 +886,13 @@ def joint_metric_suffix(metrics: dict[str, float], enabled: bool) -> str:
 
 def length_metric_suffix(metrics: dict[str, float], process: str) -> str:
     """Report the independent length and material objectives."""
-    if process != LENGTH_DFM_PROCESS:
+    if process not in LENGTH_DFM_PROCESSES:
         return ""
     return (
         f", material_loss={metrics['material_loss']:.5f}, thickness_loss={metrics['thickness_loss']:.5f}"
         f", thickness_mae_bins={metrics['thickness_mae_bins']:.2f}"
+        + (f", void_accuracy={metrics['void_accuracy']:.1%}, false_void_rate={metrics['false_void_rate']:.1%}"
+           if process == REVISABLE_LENGTH_DFM_PROCESS else "")
     )
 
 
@@ -922,7 +945,7 @@ def main() -> None:
     )
     joint = "OPEN_LAYER_DFM_JOINT" in cfg
     block = cfg.get("OPEN_LAYER_DFM_JOINT" if joint else "OPEN_VOCAB_DEPTH_FIELD") or {}
-    variable_length = not joint and nested(block, "DENOISING", "PROCESS") == LENGTH_DFM_PROCESS
+    variable_length = not joint and nested(block, "DENOISING", "PROCESS") in LENGTH_DFM_PROCESSES
     if args.check_depth_memory and (not variable_length or args.smoke_test or args.resume or nested(cfg, "CHECKPOINT", "RESUME")):
         raise ValueError("--check-depth-memory requires a fresh, full-size Length DFM config.")
     checkpoint_prefix = "open-layer-dfm-joint" if joint else "open-vocab-depth"
@@ -1044,9 +1067,9 @@ def main() -> None:
                 hybrid_dilations=(1, 2), spectrum_encoder_blocks=1, spectrum_encoder_heads=4,
             )
         process = str(nested(block, "DENOISING", "PROCESS", default="remask"))
-        if process not in {"remask", "discrete_flow", LENGTH_DFM_PROCESS}:
+        if process not in {"remask", "discrete_flow", *LENGTH_DFM_PROCESSES}:
             raise ValueError(f"Unknown open-vocabulary depth process: {process}")
-    if not joint and process in {"discrete_flow", LENGTH_DFM_PROCESS}:
+    if not joint and process in {"discrete_flow", *LENGTH_DFM_PROCESSES}:
         flow_config = optollama.model.DiscreteFlowConfig.from_dict(nested(block, "DENOISING", "FLOW", default={}))
         if float(train_cfg.get("RANDOM_REPLACE_PROB", 0.0)) != 0.0:
             raise ValueError("DFM requires TRAIN.RANDOM_REPLACE_PROB: 0.")
@@ -1056,11 +1079,12 @@ def main() -> None:
             train_cfg.get("LOSS_ON_CORRUPTED_ONLY", False)
         ):
             raise ValueError("DFM clean-field posterior training requires unweighted cross-entropy.")
-        if process == LENGTH_DFM_PROCESS:
+        if variable_length:
             weight = float(train_cfg.get("THICKNESS_LOSS_WEIGHT", 0.1))
             if not math.isfinite(weight) or weight <= 0:
                 raise ValueError("THICKNESS_LOSS_WEIGHT must be finite and positive.")
-            raw_model = OpenVocabularyLengthDFM(model_config, flow_config, block.get("LENGTH")).to(device)
+            length_model = OpenVocabularyRevisableLengthDFM if process == REVISABLE_LENGTH_DFM_PROCESS else OpenVocabularyLengthDFM
+            raw_model = length_model(model_config, flow_config, block.get("LENGTH")).to(device)
         else:
             raw_model = optollama.model.OpenVocabularyDepthFieldDFM(model_config, flow_config).to(device)
     elif not joint:
@@ -1118,13 +1142,17 @@ def main() -> None:
             )
         ):
             raise ValueError("Checkpoint denoising process or discrete-flow source differs from this config.")
+        if isinstance(raw_model, OpenVocabularyRevisableLengthDFM) and (
+            checkpoint_extra.get("length_revision") != raw_model.length_revision_config()
+        ):
+            raise ValueError("Resume requires the same VOID-tail capacity and hint jitter settings.")
         history = list(checkpoint_extra.get("history") or [])
         step_evaluations = list(checkpoint_extra.get("step_evaluations") or [])
         if ema is not None and isinstance(checkpoint_extra.get("ema"), dict):
             ema.load_state_dict(checkpoint_extra["ema"], raw_model)
         resume_cursor = checkpoint_extra.get("resume_cursor")
         if resume_cursor is not None:
-            if process == LENGTH_DFM_PROCESS and float(checkpoint_extra["thickness_loss_weight"]) != weight:
+            if variable_length and float(checkpoint_extra["thickness_loss_weight"]) != weight:
                 raise ValueError("Mid-epoch resume requires the same thickness loss weight.")
             if joint and float(checkpoint_extra.get("visible_material_replace_peak", 0.0)) != replacement_peak:
                 raise ValueError("Mid-epoch resume requires the same visible material replacement probability.")
@@ -1265,7 +1293,11 @@ def main() -> None:
                 "resume_cursor": cursor,
                 **(
                     {"thickness_loss_weight": weight, "fp32_matmul_precision": matmul_precision}
-                    if process == LENGTH_DFM_PROCESS else {}
+                    if variable_length else {}
+                ),
+                **(
+                    {"length_revision": raw_model.length_revision_config()}
+                    if isinstance(raw_model, OpenVocabularyRevisableLengthDFM) else {}
                 ),
                 **(
                     {

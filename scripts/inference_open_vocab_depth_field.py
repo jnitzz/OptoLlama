@@ -15,7 +15,12 @@ import optollama.data
 import optollama.evaluation.simulation
 import optollama.model
 import optollama.utils
-from optollama.model.open_vocab_depth_field_length import LENGTH_DFM_PROCESS, OpenVocabularyLengthDFM
+from optollama.model.open_vocab_depth_field_length import (
+    LENGTH_DFM_PROCESSES,
+    REVISABLE_LENGTH_DFM_PROCESS,
+    OpenVocabularyLengthDFM,
+    OpenVocabularyRevisableLengthDFM,
+)
 from scripts.inference_open_layer_flow import tmm_vocabulary_for_candidates
 
 
@@ -36,8 +41,8 @@ def parse_args() -> argparse.Namespace:
     )
     depth = parser.add_mutually_exclusive_group()
     depth.add_argument("--thickness-mode", choices=("predicted", "reference"),
-                       help="Length DFM: reference depth is a split diagnostic, not a deployable benchmark.")
-    depth.add_argument("--thickness-nm", type=float, help="Length DFM single-target override, on the 5 nm grid.")
+                       help="Length DFM: reference depth is a split diagnostic; for Run 09 it is a hint, not a fixed length.")
+    depth.add_argument("--thickness-nm", type=float, help="Length DFM single-target override on the 5 nm grid (a hint for Run 09).")
     trajectory = parser.add_mutually_exclusive_group()
     trajectory.add_argument(
         "--reference-thickness", action="store_true",
@@ -351,7 +356,7 @@ def make_split_loader(
          "max_total_nm": float(nested(block, "THICKNESS", "MAX_TOTAL_NM", default=10_000.0))}
         if joint else {"dz_nm": float(grid.get("DZ_NM", 5.0)), "max_total_nm": float(grid.get("MAX_THICKNESS_NM", 10_000.0))}
     )
-    if nested(block, "DENOISING", "PROCESS") == LENGTH_DFM_PROCESS:
+    if nested(block, "DENOISING", "PROCESS") in LENGTH_DFM_PROCESSES:
         geometry["supervise_empty"] = True
     collator = collator_type(
         wavelengths_nm=wavelengths,
@@ -506,6 +511,7 @@ def evaluate_split(
 
     joint = isinstance(model, optollama.model.OpenLayerJointDFM)
     variable_length = isinstance(model, OpenVocabularyLengthDFM)
+    revisable_length = isinstance(model, OpenVocabularyRevisableLengthDFM)
     count_mode = args.layer_count_mode
     count_key = "applied_layer_count" if count_mode == "reference" else "predicted_layer_count"
     thickness_mode = (args.thickness_mode or "predicted") if variable_length else (
@@ -519,11 +525,13 @@ def evaluate_split(
         diagnostic["thickness_mode"] = thickness_mode
     if material_mode is not None:
         diagnostic["material_mode"] = material_mode
-    process = LENGTH_DFM_PROCESS if variable_length else (
+    process = model.process if variable_length else (
         "joint_layer_dfm" if joint else ("discrete_flow" if isinstance(model, optollama.model.OpenVocabularyDepthFieldDFM) else "remask")
     )
     if variable_length:
         diagnostic["checkpoint_step"] = checkpoint_step
+    if revisable_length:
+        diagnostic["length_revision"] = model.length_revision_config()
     loader, dataset_size = make_split_loader(args, cfg, block, source_catalog, idx_to_token, eos_idx, pad_idx, msk_idx, joint=joint)
     token_materials = set(optollama.data.material_names_from_tokens(tokens))
     unsupported = sorted(set(candidate_names) - token_materials)
@@ -751,6 +759,8 @@ def evaluate_split(
         full_predicted_chunks: list[torch.Tensor] = []
         runs_by_target: list[list[list[dict[str, float | str]]]] = [[] for _ in range(batch_size)]
         counts_by_target: list[list[int]] = [[] for _ in range(batch_size)]
+        hint_chunks: list[torch.Tensor] = []
+        capacity_chunks: list[torch.Tensor] = []
         reference_counts = batch["layer_mask"].sum(dim=1) if count_mode == "reference" else None
         reference_bins = (batch["clean_fields"] != model.void_id).sum(dim=1) if variable_length else None
 
@@ -780,7 +790,11 @@ def evaluate_split(
                 chunk_runs, counts = joint_sample_runs(model, catalog, settings)
             elif variable_length:
                 applied = _repeat_rows(reference_bins, count, device) if thickness_mode == "reference" else None
-                fields = model.sample(**settings, lengths=applied, timing=timing_rows).cpu()
+                length_metadata = {} if revisable_length else None
+                fields = model.sample(**settings, lengths=applied, timing=timing_rows, length_metadata=length_metadata).cpu()
+                if length_metadata is not None:
+                    hint_chunks.append(length_metadata["hint_bins"].reshape(batch_size, count))
+                    capacity_chunks.append(length_metadata["capacity_bins"].reshape(batch_size, count))
                 chunk_runs = local_fields_to_runs(fields, candidate_names, void_id=model.void_id, dz_nm=dz_nm)
             else:
                 fields = model.sample(**settings, remask_strategy=remask, corruption_config=corruption).cpu()
@@ -829,6 +843,8 @@ def evaluate_split(
         full_mae_grid = torch.cat(full_mae_chunks, dim=1) if full_mae_chunks else None
         full_channel_mae_grid = torch.cat(full_channel_mae_chunks, dim=1) if full_channel_mae_chunks else None
         full_predicted_grid = torch.cat(full_predicted_chunks, dim=1) if full_predicted_chunks else None
+        hint_grid = (torch.cat(hint_chunks, dim=1) * dz_nm).tolist() if hint_chunks else None
+        capacity_grid = (torch.cat(capacity_chunks, dim=1) * dz_nm).tolist() if capacity_chunks else None
         for row in range(batch_size):
             sample_index = int(batch["sample_indices"][row])
             best_index = int(mae_grid[row].argmin())
@@ -868,6 +884,8 @@ def evaluate_split(
                     candidate_total_thickness_nm=thicknesses,
                     best_total_thickness_nm=thicknesses[best_index],
                 )
+                if hint_grid is not None and capacity_grid is not None:
+                    record.update(candidate_thickness_hint_nm=hint_grid[row], candidate_capacity_nm=capacity_grid[row])
             if predicted_grid is not None:
                 record["target_spectra"] = target_rat[row].tolist()
                 record["best_pred_spectra"] = predicted_grid[row, best_index].tolist()
@@ -897,6 +915,10 @@ def evaluate_split(
                         full_record["best_field_runs"] = full_run
                 if variable_length:
                     full_record["total_thickness_nm"] = record["candidate_total_thickness_nm"][full_best_index]
+                    if hint_grid is not None and capacity_grid is not None:
+                        full_record.update(
+                            thickness_hint_nm=hint_grid[row][full_best_index], capacity_nm=capacity_grid[row][full_best_index],
+                        )
                     if args.record_fields:
                         full_record["best_field_runs"] = runs_by_target[row][full_best_index]
                 record["full_grid"] = full_record
@@ -967,7 +989,7 @@ def main() -> None:
     if args.reference_materials and args.layer_count_mode != "reference":
         raise ValueError("--reference-materials requires --layer-count-mode reference.")
     block = cfg.get("OPEN_LAYER_DFM_JOINT" if joint else "OPEN_VOCAB_DEPTH_FIELD") or {}
-    variable_length = not joint and nested(block, "DENOISING", "PROCESS") == LENGTH_DFM_PROCESS
+    variable_length = not joint and nested(block, "DENOISING", "PROCESS") in LENGTH_DFM_PROCESSES
     if not variable_length and (args.thickness_mode is not None or args.thickness_nm is not None):
         raise ValueError("Thickness inference options require a length DFM config.")
     if args.thickness_nm is not None and args.split is not None:
@@ -1019,15 +1041,18 @@ def main() -> None:
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     if joint:
         model = optollama.model.OpenLayerJointDFM(model_config).to(device).eval()
-    elif process in {"discrete_flow", LENGTH_DFM_PROCESS}:
+    elif process in {"discrete_flow", *LENGTH_DFM_PROCESSES}:
         flow_config = optollama.model.DiscreteFlowConfig.from_dict(nested(block, "DENOISING", "FLOW", default={}))
         saved_flow = extra.get("discrete_flow_config")
         if not isinstance(saved_flow, dict) or optollama.model.DiscreteFlowConfig.from_dict(saved_flow) != flow_config:
             raise ValueError("Config discrete-flow source differs from checkpoint metadata.")
-        model = (
-            OpenVocabularyLengthDFM(model_config, flow_config, block.get("LENGTH")) if variable_length
-            else optollama.model.OpenVocabularyDepthFieldDFM(model_config, flow_config)
-        ).to(device).eval()
+        if variable_length:
+            length_model = OpenVocabularyRevisableLengthDFM if process == REVISABLE_LENGTH_DFM_PROCESS else OpenVocabularyLengthDFM
+            model = length_model(model_config, flow_config, block.get("LENGTH")).to(device).eval()
+            if isinstance(model, OpenVocabularyRevisableLengthDFM) and extra.get("length_revision") != model.length_revision_config():
+                raise ValueError("Config VOID-tail capacity or hint jitter differs from checkpoint metadata.")
+        else:
+            model = optollama.model.OpenVocabularyDepthFieldDFM(model_config, flow_config).to(device).eval()
     elif process == "remask":
         model = optollama.model.OpenVocabularyDepthFieldDiffusion(model_config).to(device).eval()
     else:
@@ -1133,6 +1158,8 @@ def main() -> None:
     mc_batch = max(1, int(args.mc_batch_size or args.mc_samples))
     all_runs: list[list[dict[str, float | str]]] = []
     all_counts: list[int] = []
+    all_hints: list[int] = []
+    all_capacities: list[int] = []
     timing_rows: list[dict] = []
     tmm_seconds = 0.0
     for start in range(0, args.mc_samples, mc_batch):
@@ -1155,7 +1182,11 @@ def main() -> None:
             all_counts.extend(counts)
         elif variable_length:
             lengths = torch.full((count,), fixed_bins, dtype=torch.long, device=device) if fixed_bins is not None else None
-            fields = model.sample(**settings, lengths=lengths, timing=timing_rows).cpu()
+            length_metadata = {} if isinstance(model, OpenVocabularyRevisableLengthDFM) else None
+            fields = model.sample(**settings, lengths=lengths, timing=timing_rows, length_metadata=length_metadata).cpu()
+            if length_metadata is not None:
+                all_hints.extend(length_metadata["hint_bins"].tolist())
+                all_capacities.extend(length_metadata["capacity_bins"].tolist())
             all_runs.extend(local_fields_to_runs(fields, candidate_names, void_id=model.void_id, dz_nm=dz_nm))
         else:
             fields = model.sample(**settings, remask_strategy=remask, corruption_config=corruption).cpu()
@@ -1214,6 +1245,8 @@ def main() -> None:
                           total_thickness_nm=sum(float(run["thickness_nm"]) for run in runs))
         if variable_length:
             record["total_thickness_nm"] = sum(float(run["thickness_nm"]) for run in runs)
+        if all_hints:
+            record.update(thickness_hint_nm=all_hints[index] * dz_nm, capacity_nm=all_capacities[index] * dz_nm)
         if predicted_rat is not None and mae is not None:
             record["mae"] = float(mae[index])
             record["pred_spectra"] = predicted_rat[index].tolist()
@@ -1221,7 +1254,8 @@ def main() -> None:
     payload = {
         "checkpoint": str(args.checkpoint),
         "denoising_process": process,
-        "discrete_flow_source": model.flow_config.to_dict() if process in {"discrete_flow", LENGTH_DFM_PROCESS} else None,
+        "discrete_flow_source": model.flow_config.to_dict() if process in {"discrete_flow", *LENGTH_DFM_PROCESSES} else None,
+        **({"length_revision": model.length_revision_config()} if isinstance(model, OpenVocabularyRevisableLengthDFM) else {}),
         "target": str(target_path),
         "continuous_time": True,
         "sampling_steps": steps,

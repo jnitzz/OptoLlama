@@ -8,7 +8,13 @@ from safetensors.torch import save_file
 
 from optollama.model.open_vocab_depth_field import OpenVocabularyDepthFieldConfig
 from optollama.model.open_vocab_depth_field_dfm import DiscreteFlowConfig
-from optollama.model.open_vocab_depth_field_length import LENGTH_DFM_PROCESS, OpenVocabularyLengthDFM, active_bins
+from optollama.model.open_vocab_depth_field_length import (
+    LENGTH_DFM_PROCESS,
+    REVISABLE_LENGTH_DFM_PROCESS,
+    OpenVocabularyLengthDFM,
+    OpenVocabularyRevisableLengthDFM,
+    active_bins,
+)
 from scripts import inference_open_vocab_depth_field as inference
 from scripts import train_open_vocab_depth_field as trainer
 
@@ -133,7 +139,88 @@ def test_predicted_length_head_controls_sampling(example):
     assert (empty == model.void_id).all()
 
 
-@pytest.mark.parametrize("grouping", ["off", "on", "resume"])
+@pytest.fixture
+def revisable(example):
+    """Use a small margin to exercise the exact capacity and tail labels."""
+    base, conditions = example
+    model = OpenVocabularyRevisableLengthDFM(
+        base.open_vocab_config, base.flow_config,
+        {"PATCH_BUCKETS": [8, 64, 256, 500], "REVISION": {"SLACK_BINS": 8, "HINT_JITTER_BINS": 8}},
+    )
+    return model, conditions
+
+
+def test_hint_jitter_keeps_reference_bins_and_void_receives_gradient(revisable):
+    """Jitter both ways without truncating the reference or exceeding the hard cap."""
+    model, conditions = revisable
+    references = torch.tensor([0, 40, 1999, 2000]).repeat(64)
+    hints = model.training_length_hints(references)
+    capacity = model.depth_capacity(hints)
+    assert (hints[references == 40] < 40).any() and (hints[references == 40] > 40).any()
+    assert ((references <= capacity) & (capacity <= 2000)).all()
+    assert (hints - references).abs().max() <= 8
+
+    batch = {key: value for key, value in conditions.items() if key != "spectra"}
+    batch.update(
+        target_spectrum=conditions["spectra"].transpose(1, 2),
+        clean_fields=torch.full((3, model.depth_bins), model.void_id),
+        sample_mask=torch.ones(3, dtype=torch.bool),
+    )
+    output = trainer.compute_length_loss(model.train(), model, batch, {"THICKNESS_LOSS_WEIGHT": 0.1})
+    assert output["material_loss"] > 0  # Run 08 has no endpoint supervision for an empty row.
+    assert output["thickness_loss"] > 0
+    output["loss"].backward()
+    assert model.special_embeddings.grad[0].abs().sum() > 0
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters() if p.requires_grad)
+
+
+def test_void_is_revisable_and_final_field_is_one_prefix(revisable):
+    """Allow zero hints to grow, long hints to shrink, and the final cut to skip an isolated VOID."""
+    model, conditions = revisable
+    hints = torch.tensor([0, 5, 1997])
+    final_lengths = torch.tensor([7, 3, 2000])
+    observed = []
+
+    def endpoint_logits(fields, hints, times, target, materials, candidate_mask):
+        observed.append(fields.clone())
+        size = fields.shape[1]
+        logits = torch.full((len(hints), size, model.num_materials), -30.0)
+        logits[..., model.void_id] = 4.0
+        if float(times[0]) < 0.9:
+            lookup = dict(zip([0, 5, 1997], final_lengths.tolist(), strict=True))
+            for row, hint in enumerate(hints.tolist()):
+                logits[row, : lookup[hint], 0] = 8.0
+                if hint == 0:
+                    logits[row, 0, model.void_id] = 9.0  # Not enough evidence to end the whole stack at bin 0.
+        return logits
+
+    timing, metadata = [], {}
+    with patch.object(model, "_denoise", side_effect=endpoint_logits):
+        sample = model.eval().sample(**conditions, lengths=hints, steps=3, deterministic=True, timing=timing, length_metadata=metadata)
+    torch.testing.assert_close(metadata["hint_bins"], hints)
+    torch.testing.assert_close(metadata["capacity_bins"], torch.tensor([8, 13, 2000]))
+    assert (observed[0][0, :8] == model.mask_id).all() and (observed[1][0, :8] == model.void_id).all()
+    assert (sample[active_bins(final_lengths, sample.shape[1])] == 0).all()
+    assert (sample[~active_bins(final_lengths, sample.shape[1])] == model.void_id).all()
+    assert {(r["processed_patches"], r["candidates"]) for r in timing} == {(4, 2), (500, 1)}
+
+
+def test_stochastic_void_sampling_is_reproducible(revisable):
+    """The synthesized fields contain only valid candidates in one bounded prefix."""
+    model, conditions = revisable
+    hints = torch.tensor([0, 5, 37])
+    settings = {**conditions, "lengths": hints, "steps": 3, "temperature": 0.4}
+    before = model.eval().sample(**settings, generator=torch.Generator().manual_seed(7))
+    after = model.sample(**settings, generator=torch.Generator().manual_seed(7))
+    torch.testing.assert_close(before, after, rtol=0, atol=0)
+    occupied = before != model.void_id
+    lengths = occupied.sum(dim=1)
+    assert (lengths <= model.depth_capacity(hints)).all()
+    assert torch.equal(occupied, active_bins(lengths, before.size(1)))
+    assert (before[occupied] < 2).all()  # The third candidate is padded.
+
+
+@pytest.mark.parametrize("grouping", ["off", "on", "resume", "void"])
 def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch, grouping):
     """Resume mid-epoch bit exactly and exercise all three inference modes with TMM."""
     data = tmp_path / "data"
@@ -210,6 +297,11 @@ def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch, groupin
             },
         },
     }
+    if grouping == "void":
+        block = config["OPEN_VOCAB_DEPTH_FIELD"]
+        block["DENOISING"]["PROCESS"] = REVISABLE_LENGTH_DFM_PROCESS
+        block["LENGTH"]["REVISION"] = {"SLACK_BINS": 4, "HINT_JITTER_BINS": 4}
+        block["TRAIN"]["THICKNESS_GROUPING"]["ENABLED"] = True
     config_path = tmp_path / "length.yaml"
     config_path.write_text(json.dumps(config), encoding="utf-8")
     train_args = ["train", "--config", str(config_path), "--device", "cpu"]
@@ -237,6 +329,9 @@ def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch, groupin
     assert before["extra"]["global_optimizer_steps"] == after["extra"]["global_optimizer_steps"] == 2
     assert after["extra"]["fp32_matmul_precision"] == "high"
     assert after["extra"]["history"][0]["train"]["samples"] == 4
+    if grouping == "void":
+        assert after["extra"]["length_revision"] == {"slack_bins": 4, "hint_jitter_bins": 4}
+        assert "void_accuracy" in after["extra"]["history"][0]["val"]
     active = torch.load(output / "open-vocab-depth-progress.pt", weights_only=False)["extra"]["resume_cursor"]
     if grouping == "off":
         assert "thickness_grouping" not in active
@@ -283,7 +378,16 @@ def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch, groupin
         for sample in payload["samples"]:
             assert sample["full_grid"]["best_mae"] >= 0
             assert len(sample["full_grid"]["best_pred_spectra"][0]) == 7
-            if mode == "reference":
+            if grouping == "void":
+                assert payload["denoising_process"] == REVISABLE_LENGTH_DFM_PROCESS
+                assert payload["length_revision"] == {"slack_bins": 4, "hint_jitter_bins": 4}
+                if mode == "reference":
+                    assert sample["candidate_thickness_hint_nm"] == [sample["reference_thickness_nm"]] * 2
+                for hint, limit, length in zip(sample["candidate_thickness_hint_nm"], sample["candidate_capacity_nm"],
+                                               sample["candidate_total_thickness_nm"], strict=True):
+                    assert limit == min(hint + 20, 80)
+                    assert 0 <= length <= limit
+            elif mode == "reference":
                 assert sample["candidate_total_thickness_nm"] == [sample["reference_thickness_nm"]] * 2
     report = tmp_path / "fixed.json"
     monkeypatch.setattr(sys, "argv", [*args, "--target", str(target), "--thickness-nm", "25", "--save", str(report)])
@@ -291,4 +395,8 @@ def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch, groupin
     payload = json.loads(report.read_text())
     assert payload["thickness_mode"] == "fixed"
     assert payload["execution_profile"]["tmm_device"] == "cpu"
-    assert all(row["total_thickness_nm"] == 25 and row["mae"] >= 0 for row in payload["samples"])
+    if grouping == "void":
+        assert all(row["thickness_hint_nm"] == 25 and row["capacity_nm"] == 45 for row in payload["samples"])
+        assert all(0 <= row["total_thickness_nm"] <= 45 and row["mae"] >= 0 for row in payload["samples"])
+    else:
+        assert all(row["total_thickness_nm"] == 25 and row["mae"] >= 0 for row in payload["samples"])
