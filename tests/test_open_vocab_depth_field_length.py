@@ -365,17 +365,29 @@ def test_mid_epoch_resume_and_exact_tmm_inference(tmp_path, monkeypatch, groupin
     ]
     for mode in ("reference", "predicted"):
         report = tmp_path / f"{mode}.json"
+        export = ["--record-all-fields", "--start-index", "1"] if mode == "predicted" else []
         monkeypatch.setattr(
             sys,
             "argv",
-            [*args, "--split", "test", "--thickness-mode", mode, "--full-grid-metrics", "--batch-size", "2", "--save", str(report)],
+            [*args, "--split", "test", "--thickness-mode", mode, "--full-grid-metrics",
+             "--batch-size", "2", "--save", str(report), *export],
         )
         inference.main()
         payload = json.loads(report.read_text())
         assert payload["thickness_mode"] == mode
         assert payload["execution_profile"] == {"model_device": "cpu", "tmm_device": "cpu", "fp32_matmul_precision": "highest"}
-        assert payload["summary"]["num_samples"] == 4
+        assert payload["summary"]["num_samples"] == (3 if mode == "predicted" else 4)
+        assert payload.get("record_all_fields", False) == (mode == "predicted")
         for sample in payload["samples"]:
+            if mode == "predicted":
+                assert sample["sample_index"] >= 1
+                assert len(sample["candidate_field_runs"]) == 2
+                assert [
+                    sum(run["thickness_nm"] for run in stack) for stack in sample["candidate_field_runs"]
+                ] == sample["candidate_total_thickness_nm"]
+                assert sample["candidate_field_runs"][sample["full_grid"]["best_mc_index"]] == sample["full_grid"]["best_field_runs"]
+            else:
+                assert "candidate_field_runs" not in sample
             assert sample["full_grid"]["best_mae"] >= 0
             assert len(sample["full_grid"]["best_pred_spectra"][0]) == 7
             if grouping == "void":

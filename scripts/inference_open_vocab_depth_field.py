@@ -34,6 +34,7 @@ def parse_args() -> argparse.Namespace:
     source.add_argument("--target", default=None, help="Single target CSV/JSON. Defaults to TARGET from the config.")
     source.add_argument("--split", choices=("train", "test"), default=None, help="Evaluate a configured dataset split.")
     parser.add_argument("--max-samples", type=int, default=None, help="Maximum split samples; defaults to NUM_SAMPLES_TEST.")
+    parser.add_argument("--start-index", type=int, default=0, help="Start of a contiguous split subset (sharded loading only).")
     parser.add_argument("--batch-size", type=int, default=1, help="Target spectra per split-evaluation batch.")
     parser.add_argument(
         "--layer-count-mode", choices=("predicted", "reference"),
@@ -93,6 +94,10 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=False,
         help="For split evaluation, save target and best-candidate material runs.",
+    )
+    parser.add_argument(
+        "--record-all-fields", action="store_true",
+        help="For split evaluation, also save every proposal stack in MC order.",
     )
     parser.add_argument(
         "--full-grid-metrics",
@@ -391,6 +396,7 @@ def make_split_loader(
             paths,
             split=args.split,
             subset_n=subset_n,
+            start_index=args.start_index,
             rank=0,
             world_size=1,
             seed=int(args.seed if args.seed is not None else cfg.get("SEED", 0)),
@@ -398,6 +404,8 @@ def make_split_loader(
         )
         workers = 0
     else:
+        if args.start_index:
+            raise ValueError("--start-index requires sharded loading.")
         eager: torch.utils.data.Dataset = optollama.data.SpectraDataset(paths)
         dataset = torch.utils.data.Subset(eager, range(min(subset_n, len(eager))))
     loader = torch.utils.data.DataLoader(
@@ -622,6 +630,10 @@ def evaluate_split(
         ]
         if bool(previous.get("full_grid_metrics", False)) != score_full_grid:
             changed.append("full_grid_metrics")
+        if bool(previous.get("record_all_fields", False)) != args.record_all_fields:
+            changed.append("record_all_fields")
+        if previous.get("start_index", 0) != args.start_index:
+            changed.append("start_index")
         if changed:
             raise ValueError(f"Cannot resume {save_path}: evaluation settings changed: {changed}")
         records = list(previous.get("samples") or [])
@@ -672,6 +684,10 @@ def evaluate_split(
             "summary": summarize_split_records(ordered),
             "samples": ordered,
         }
+        if args.record_all_fields:
+            result["record_all_fields"] = True
+        if args.start_index:
+            result["start_index"] = args.start_index
         if joint:
             legacy_rows = [row for row in ordered if row["target_layer_count"] > 0]
             result["summary"]["nonempty_reference"] = summarize_split_records(legacy_rows)
@@ -867,6 +883,8 @@ def evaluate_split(
             if args.record_fields:
                 record["target_field_runs"] = target_runs[row]
                 record["best_field_runs"] = runs_by_target[row][best_index]
+            if args.record_all_fields:
+                record["candidate_field_runs"] = runs_by_target[row]
             if joint:
                 selected_runs = runs_by_target[row][best_index]
                 record.update(
@@ -980,6 +998,10 @@ def evaluate_split(
 def main() -> None:
     """Sample candidate-local fields and optionally score them with exact TMM."""
     args = parse_args()
+    if args.record_all_fields and not args.split:
+        raise ValueError("--record-all-fields requires --split.")
+    if args.start_index < 0 or (args.start_index and not args.split):
+        raise ValueError("--start-index requires a split and must be nonnegative.")
     cfg = optollama.utils.load_config_file(args.config)
     joint = "OPEN_LAYER_DFM_JOINT" in cfg
     if args.layer_count_mode is not None and (not joint or args.split is None):
