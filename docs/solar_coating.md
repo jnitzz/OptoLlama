@@ -171,3 +171,82 @@ families don't overlap training/validation. It reports inverse optical error
 and falls back to the bare score if there is no feasible proposal. Arbitrary
 recipe input does not imply generalization outside the training distribution;
 the model has a configurable maximum candidate count and coating raster depth.
+
+## Precomputed 100k shard trial
+
+This is separate from the recipe pilot. It scans 500 deterministic rows from
+each of the 200 source files (25,000 per folder), regenerating both views at
+normal incidence on a 65-point 400-870 nm grid. This generator supports
+**coherent air/air source stacks only**, not millimeter glass or other mixed
+coherence recipes. It uses a batched Fresnel recursion with decaying waves,
+and checks one assembly per input file against the exact reference TMM before
+float16 storage. It does not read the shard's saved spectra. For this normal
+incidence isotropic case, the two polarizations have identical powers.
+
+Each accepted input becomes one label: a native legal outer stack when it
+matches the sampled side mode, otherwise a bounded synthetic coating on a
+native contiguous core. Side modes target a 1:1:1 front/rear/both mix among
+nonempty coatings and about 5% bare examples overall. Empty source stacks are
+counted and rejected. Mirrored and adjacent-identical-material core sequences
+are assigned deterministically to an approximately 90/5/5 family split.
+Related but nonidentical sequences can still cross splits. The measured 10 nm
+recipe is not an input and remains a separate transfer test.
+
+On the HPC, from the repository root, activate the OptoLlama environment:
+
+```bash
+python -c 'import tmm' || python -m pip install 'tmm>=0.2'
+mkdir -p logs
+base="${OPTOLLAMA_DATA_PATH:-$PWD/data}"
+dataset="$base/fixed_core_shards_100k"
+run="$base/output_FIXED_CORE_SHARDS_100K/run-01"
+python scripts/prepare_fixed_core_shards.py plan --out "$dataset" \
+  --groups "$base"/realistic_10um_20M_train/{00,01,02,03} \
+  --tokens "$base/realistic_02_test/tokens.json" --materials-dir "$base/materials"
+
+# Set this to an available CPU partition from `sinfo -s`.
+cpu_partition=YOUR_CPU_PARTITION
+sbatch -p "$cpu_partition" --array=0-19%8 jobscripts/prepare_fixed_core_shards.sh "$dataset"
+```
+
+Once the array finishes, validate the shards and start GPU training separately:
+
+```bash
+python scripts/prepare_fixed_core_shards.py finalize --out "$dataset" &&
+  sbatch --constraint=H200 jobscripts/train_fixed_core_shards.sh "$dataset" "$run" --epochs 5
+```
+
+`finalize` refuses incomplete arrays. It prints missing task IDs; resubmit
+just those IDs with `--array` (or repeat the array; verified tasks are skipped).
+Do not submit overlapping arrays for the same output directory. The GPU job
+streams one shard at a time, evaluates denoising loss at epoch boundaries and
+at sample-count intervals, and writes `progress.pt`, `best.pt`, and
+`training.json`. TMM is not used in training or loss validation. After the old
+job has stopped, resume from the last saved optimizer and shard position:
+
+```bash
+sbatch --constraint=H200 jobscripts/train_fixed_core_shards.sh "$dataset" "$run" \
+  --epochs 5 --resume "$run/progress.pt"
+```
+
+`--epochs` is the total, not the additional epoch count. Keep the dataset,
+batch size, architecture, LR and validation settings unchanged on resume.
+This is a single-GPU trainer; GPU utilization and epoch time at full scale
+should be measured. For the 20M **input** scan, plan in a fresh directory with
+`--rows-per-file 0 --files-per-task 1` and submit `--array=0-199%8`. The number
+of accepted rows is lower if a source row has no physical core; the train
+split is smaller again. The full scan does not promise 20M training rows.
+
+Run the optical benchmark separately so it doesn't delay resuming training:
+
+```bash
+srun -p gpu --constraint=H200 --nodes=1 --ntasks=1 --gres=gpu:1 --mem=8G --cpu-bind=none \
+  python -u scripts/train_fixed_core_shards.py benchmark --data "$dataset" \
+  --checkpoint "$run/best.pt" --out "$run/held-out-optics.json" --samples 32 --budget 24
+```
+
+This compares identical-budget plain and model-seeded search on cached held-out
+targets, with exact TMM only for scoring proposals and optimization. It reports
+empty, invalid, and valid nonempty proposal counts. Invalid-reason counts can
+overlap. The original `solar_coating.py sample` command can also consume `best.pt`
+for the separate 10 nm recipe; the measured recipe is not in the repository.

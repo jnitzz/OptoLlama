@@ -278,14 +278,28 @@ def predict_case(args, case, objective, model, checkpoint, seed, *, generated=No
     }
 
 
+def require_held_out(case, checkpoint):
+    if case.family in checkpoint["train_families"] or case.optical_identity() in checkpoint["train_core_ids"]:
+        raise ValueError(f"Test cell overlaps training or validation: {case.name}")
+    if library := checkpoint.get("shard_family_library"):
+        from optollama.data.solar_coating_shards import family_id, family_split
+
+        core = case.solver.cell
+        names = [layer.material for layer in core.layers]
+        # Conservative for archive materials: only families assigned to test are accepted.
+        if (core.representation == "layer_resolved" and core.media == ("air", "air")
+                and all(layer.coherent for layer in core.layers) and set(names).issubset(library)
+                and family_split(family_id(names)) != "test"):
+            raise ValueError(f"Core family is not in the archive test split: {case.name}")
+
+
 def evaluate(args, cases, model, checkpoint):
     data = labeled_cases(cases, "test", args.examples, args.seed + 2)
     if not data:
         raise ValueError("No held-out test recipes.")
     summaries = []
     for i, (case, rat, weights, coating) in enumerate(data):
-        if case.family in checkpoint["train_families"] or case.optical_identity() in checkpoint["train_core_ids"]:
-            raise ValueError(f"Test cell overlaps training or validation: {case.name}")
+        require_held_out(case, checkpoint)
         objective = Objective(case.solver, rat, weights, active_floor=case.active_floor, photon_flux=case.photon_flux)
         seed = args.seed + i
         generated = proposals_from_model(args, case, objective, model, checkpoint, seed) if args.benchmark_budget else None
@@ -516,9 +530,8 @@ def main():
         model, checkpoint = load_model(args)
         if args.action == "sample":
             case = cases[args.cell]
-            if args.require_held_out and (case.family in checkpoint["train_families"]
-                                          or case.optical_identity() in checkpoint["train_core_ids"]):
-                raise ValueError(f"Test cell overlaps training or validation: {case.name}")
+            if args.require_held_out:
+                require_held_out(case, checkpoint)
             if args.mode != "both":
                 flags = tuple(enabled and args.mode == side for enabled, side in zip(case.limits.enabled, ("front", "rear")))
                 case = replace(case, limits=replace(case.limits, enabled=flags))
