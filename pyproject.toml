@@ -48,6 +48,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+coatings = ["tmm>=0.2"]
 dev = [
     "pre-commit",
     "ruff",
