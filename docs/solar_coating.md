@@ -99,6 +99,60 @@ and bounded coating augmentations get full-assembly labels from TMM. No real
 cell data is required for the demo. Inverse training on actual cell families
 requires representative recipes and optical constants.
 
+## First HPC pilot
+
+From the repository root on the cluster, with the OptoLlama environment active:
+
+```bash
+python -m pip install 'tmm>=0.2'
+mkdir -p logs
+sbatch jobscripts/train_fixed_core_pilot_01.sh
+# Optional: add --constraint=H200 before the script path.
+```
+
+This is a fresh, single-GPU job (32 GiB host RAM, 12-hour wall-time limit).
+It draws 384 cores from `realistic_10um_20M_train/{00,01,02,03}` under
+`OPTOLLAMA_DATA_PATH` (default: `data` in the repo). It groups mirrored
+ordered material sequences into one family and targets a 70/15/15 split.
+Outer pieces of native stacks are retained as labels when legal, with up to
+three layers per side, 20-180 nm per layer and 300 nm of coating total.
+The pilot uses normal incidence, unpolarized light from both sides, a
+400-870 nm TMM grid and 64 neural spectrum queries. It does not import the
+real 10 nm recipe, its target, or any of its coating-search results.
+
+Outputs are in `$OPTOLLAMA_DATA_PATH/output_FIXED_CORE_PILOT_01/job-<job-id>`:
+`shard-recipes.yaml` (with source shard and row), `training.json`, `best.pt`,
+and `held-out-shards.json`. The benchmark compares plain search with the same
+search seeded by model proposals under a cap of 24 TMM calls per target per
+arm (not counting the shared bare solve). Both arms use the same optimizer;
+the seeded arm fills missing seeds from plain search. Actual calls, scores and
+wall times (including proposal generation for the seeded arm) are reported.
+Use the benchmark arm metrics, not the separate raw proposal score, for the
+budget-matched comparison. Adjust `PILOT_CORES`, `PILOT_EPOCHS`,
+`PILOT_AUGMENTATIONS` or `PILOT_TMM_BUDGET` in the submission environment as
+needed. This trainer has no optimizer-state resume.
+
+After training, keep the 10 nm case separate and test the saved weights:
+
+```bash
+job=YOUR_JOB_ID
+out="${OPTOLLAMA_DATA_PATH:-$PWD/data}/output_FIXED_CORE_PILOT_01/job-$job"
+srun -p gpu --nodes=1 --ntasks=1 --gres=gpu:1 --mem=8G --cpu-bind=none \
+  "$HOME/.venv/optollama/bin/python" -u scripts/solar_coating.py \
+  --recipe cases/transparentperovskiteglass/screen_10nm_two_sides.yaml --device cuda \
+  sample --cell st-mapbi3-10nm-screen --require-held-out \
+  --checkpoint "$out/best.pt" --output "$out/held-out-10nm.json" \
+  --mc 64 --steps 16 --batch-size 16 --temperature 0.5
+```
+
+This zero-shot check uses the measurement recipe as-is, including its
+two-layer-per-side limit, reflectance target and 95% active-absorption floor.
+The stricter neutral-color and bare-transmission requirements from the
+separate coating study are not training losses or guards in this command.
+Novel core materials, millimeter-scale incoherent glass and wavelengths below
+400 nm are outside the shard pilot's training distribution. For this reason
+the 10 nm check is a transfer test, not the main selection benchmark.
+
 The model uses separate variable-width Patch4 coating fields and one joint
 attention pass per denoising step. It encodes the ordered intact cell, including
 ports, coherence flags, and thickness descriptors. Per-side length priors

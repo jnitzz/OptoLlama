@@ -12,7 +12,7 @@ from optollama.data.solar_coating import (
 from optollama.evaluation.solar_coating import Coating, FixedCoreTMM, Layer, View, load_nk, optimize_coatings, plain_seeds
 from optollama.model.open_vocab_depth_field import OpenVocabularyDepthFieldConfig
 from optollama.model.solar_coating_dfm import SolarCoatingDFM
-from scripts.solar_coating import proposal_seeds
+from scripts.solar_coating import assign_pilot_splits, compare_search, proposal_seeds
 
 pytest.importorskip("tmm")
 
@@ -92,6 +92,25 @@ def test_legacy_proposal_orientation_and_budget(cases, tmp_path):
     assert demo.limits.allows(front) is True
     _, calls, _ = optimize_coatings(demo.objective(), demo.limits, [front], mode="front", budget=1)
     assert calls == 1
+
+
+def test_pilot_keeps_all_examples_from_a_core_family_in_one_split():
+    rows = [{"family": str(i)} for i in range(20) for _ in range(2)]
+    assign_pilot_splits(rows)
+    assert {s: sum(r["split"] == s for r in rows) for s in ("train", "val", "test")} == {
+        "train": 28, "val": 6, "test": 6,
+    }
+    assert all(rows[i]["split"] == rows[i + 1]["split"] for i in range(0, len(rows), 2))
+
+
+def test_pilot_search_uses_same_cap_and_plain_fallback(cases):
+    case = cases["demo-cell"]
+    report = compare_search(case, case.objective(), ([Coating()], 0.125), seed=4, budget=6)
+    a, b = report["plain"], report["model_seeded"]
+    assert a["tmm_calls"] == b["tmm_calls"] <= 6
+    assert a["score"] == b["score"]
+    assert a["coating"] == b["coating"]
+    assert b["seconds"] >= 0.125
 
 
 def test_candidate_round_trip_and_joint_model(cases):

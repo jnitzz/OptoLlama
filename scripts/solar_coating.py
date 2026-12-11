@@ -185,6 +185,7 @@ def train(args, cases):
         spectrum_encoder_blocks=1, spectrum_patch_size=4, spectrum_patch_stride=4,
         query_spectrum=True, candidate_cross_attention=True, fp32_attention=True,
     )
+    print("Simulating train/validation labels with CPU TMM...", flush=True)
     train_cases = labeled_cases(cases, "train", args.examples, args.seed)
     val_cases = labeled_cases(cases, "val", max(4, args.examples // 2), args.seed + 1)
     if not train_cases or not val_cases:
@@ -192,6 +193,8 @@ def train(args, cases):
     model = SolarCoatingDFM(config, min(args.slack, args.bins)).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     params = sum(p.numel() for p in model.parameters())
+    print(f"Fixed-core model: {params:,} parameters, {len(train_cases):,} train and "
+          f"{len(val_cases):,} validation examples", flush=True)
     history = []
     rng = np.random.default_rng(args.seed)
     best = float("inf")
@@ -260,8 +263,9 @@ def proposals_from_model(args, case, objective, model, checkpoint, seed):
     return coatings, perf_counter() - started
 
 
-def predict_case(args, case, objective, model, checkpoint, seed):
-    coatings, elapsed = proposals_from_model(args, case, objective, model, checkpoint, seed)
+def predict_case(args, case, objective, model, checkpoint, seed, *, generated=None):
+    coatings, elapsed = (proposals_from_model(args, case, objective, model, checkpoint, seed)
+                         if generated is None else generated)
     ranked = [(c, *objective.score(result), result) for c in dict.fromkeys(coatings) if case.limits.allows(c)
               for result in (objective.solver.evaluate(c),)]
     ranked.sort(key=lambda item: (not item[2], item[1]))
@@ -283,17 +287,68 @@ def evaluate(args, cases, model, checkpoint):
         if case.family in checkpoint["train_families"] or case.optical_identity() in checkpoint["train_core_ids"]:
             raise ValueError(f"Test cell overlaps training or validation: {case.name}")
         objective = Objective(case.solver, rat, weights, active_floor=case.active_floor, photon_flux=case.photon_flux)
-        result = predict_case(args, case, objective, model, checkpoint, args.seed + i)
+        seed = args.seed + i
+        generated = proposals_from_model(args, case, objective, model, checkpoint, seed) if args.benchmark_budget else None
+        result = predict_case(args, case, objective, model, checkpoint, seed, generated=generated)
         result.pop("coatings")
         bare = objective.score(objective.baseline)[0]
         best = result["best"]
         row = dict(cell=case.name, reference_coating=asdict(coating), bare_score=bare, **result)
         row["best_feasible_or_bare"] = min(bare, best["score"]) if best and best["feasible"] else bare
+        if args.benchmark_budget:
+            row["search_benchmark"] = compare_search(case, objective, generated, seed, args.benchmark_budget)
         summaries.append(row)
-    return {"examples": len(summaries), "cells": sorted({r["cell"] for r in summaries}),
+    report = {"examples": len(summaries), "cells": sorted({r["cell"] for r in summaries}),
             "mean_bare": float(np.mean([r["bare_score"] for r in summaries])),
             "mean_best_feasible_or_bare": float(np.mean([r["best_feasible_or_bare"] for r in summaries])),
             "rows": summaries}
+    if args.benchmark_budget:
+        rows = [r["search_benchmark"] for r in summaries]
+        report["search_benchmark"] = {
+            "max_tmm_calls_per_arm": args.benchmark_budget,
+            **{arm: {"mean_score": float(np.mean([r[arm]["score"] for r in rows])),
+                     "mean_tmm_calls": float(np.mean([r[arm]["tmm_calls"] for r in rows])),
+                     "mean_seconds": float(np.mean([r[arm]["seconds"] for r in rows]))}
+               for arm in ("plain", "model_seeded")},
+            "model_seeded_wins": sum(r["model_seeded"]["score"] < r["plain"]["score"] - 1e-8 for r in rows),
+            "model_seeded_losses": sum(r["model_seeded"]["score"] > r["plain"]["score"] + 1e-8 for r in rows),
+        }
+    return report
+
+
+def compare_search(case, objective, generated, seed, budget):
+    """Use identical TMM budgets and box-constrained refinement in both search arms."""
+    proposals, sampling_seconds = generated
+    mode = {(True, False): "front", (False, True): "rear"}.get(case.limits.enabled, "both")
+    result = {}
+    for arm in ("plain", "model_seeded"):
+        modes = ("front", "rear", "both") if mode == "both" else (mode,)
+        seeds = (coat for group in itertools.zip_longest(*(plain_seeds(case.limits, m, seed) for m in modes))
+                 for coat in group if coat is not None)
+        if arm == "model_seeded":
+            seeds = itertools.chain(proposals, seeds)
+        ranked, calls, elapsed = optimize_coatings(objective, case.limits, seeds, mode=mode,
+                                                    budget=budget)
+        coat, score, feasible, _ = ranked[0]
+        result[arm] = {"score": score, "feasible": feasible, "tmm_calls": calls,
+                       "seconds": elapsed + (sampling_seconds if arm == "model_seeded" else 0),
+                       "coating": asdict(coat)}
+    return result
+
+
+def assign_pilot_splits(cells):
+    families = {}
+    for row in cells:
+        families.setdefault(row["family"], []).append(row)
+    if len(families) < 3:
+        raise ValueError("Not enough distinct core families to populate all splits.")
+    target = dict(zip(("train", "val", "test"), np.array([0.70, 0.15, 0.15]) * len(cells)))
+    counts = dict.fromkeys(target, 0)
+    for family in sorted(families.values(), key=len, reverse=True):
+        split = max(target, key=lambda s: (target[s] - counts[s]) / target[s])
+        for row in family:
+            row["split"] = split
+        counts[split] += len(family)
 
 
 def import_shards(args):
@@ -309,22 +364,39 @@ def import_shards(args):
     cells = []
     rng = np.random.default_rng(args.seed)
     families = {}
-    paths = collect_safetensor_paths(args.shards)
     if args.examples < 3:
         raise ValueError("Request at least three examples to populate train/val/test.")
-    for path in paths:
+    pilot = args.balanced_pilot
+    limits = {"max_layers": 3, "min_nm": 20, "max_nm": 180, "max_added_nm": 300} if pilot else {}
+    if pilot and args.examples < len(args.shards):
+        raise ValueError("Balanced import needs at least one requested example per shard input.")
+    groups = ([collect_safetensor_paths(item) for item in args.shards] if pilot
+              else [collect_safetensor_paths(args.shards)])
+    quota, extra = divmod(args.examples, len(groups))
+
+    def scan(path, wanted):
         with safe_open(path, framework="pt", device="cpu") as file:
             stacks = file.get_slice("thin_films")
-            choices = rng.choice(stacks.get_shape()[0], min(args.examples * 8, stacks.get_shape()[0]), replace=False)
+            tries = max(64, wanted * 32) if pilot else args.examples * 8
+            choices = rng.choice(stacks.get_shape()[0], min(tries, stacks.get_shape()[0]), replace=False)
+            found = 0
             for row in choices:
                 mats, thickness = parse_layer_stack(stacks[int(row):int(row) + 1], ids, indices,
                                                      eos_idx=eos, pad_idx=pad, msk_idx=mask, merge_adjacent=False)
                 if len(mats) < 2:
                     continue
                 material_order = tuple(names[i] for i in mats)
-                starts = [(a, b) for a, b in ((1, len(mats)), (0, len(mats) - 1), (1, len(mats) - 1))
+                n = len(mats)
+                cuts = ([(a, n - z) for a in range(4) for z in range(4) if a + z]
+                        if pilot else [(1, n), (0, n - 1), (1, n - 1)])
+                starts = [(a, b) for a, b in cuts
                           if a < b and all(20 <= d <= 180 for d in thickness[:a] + thickness[b:])
-                          and sum(thickness[:a] + thickness[b:]) <= 360]
+                          and sum(thickness[:a] + thickness[b:]) <= limits.get("max_added_nm", 360)]
+                if pilot:
+                    starts = [(a, b) for a, b in starts
+                              if all(x != y for side in (material_order[:a], material_order[b:])
+                                     for x, y in zip(side, side[1:]))
+                              and all(abs(d / DZ - round(d / DZ)) < 1e-6 for d in thickness[:a] + thickness[b:])]
                 if not starts:
                     continue
                 a, b = starts[int(rng.integers(len(starts)))]
@@ -332,18 +404,43 @@ def import_shards(args):
                 signature = min(signature, signature[::-1])
                 family = hashlib.sha256(json.dumps(signature).encode()).hexdigest()[:16]
                 split = families.setdefault(family, ("train", "val", "test")[len(families) % 3])
-                cells.append({"id": f"import-{len(cells):05}", "family": family, "split": split, "core_slice": [a, b],
-                              "full_stack": [{"material": name, "thickness_nm": d}
-                                             for name, d in zip(material_order, thickness, strict=True)]})
-                if len(cells) >= args.examples:
-                    break
-        if len(cells) >= args.examples:
-            break
+                cell = {"id": f"import-{len(cells):05}", "family": family, "split": split, "core_slice": [a, b],
+                        "full_stack": [{"material": name, "thickness_nm": d}
+                                       for name, d in zip(material_order, thickness, strict=True)]}
+                if pilot:
+                    cell["source"] = {"shard": str(Path(path).resolve()), "row": int(row)}
+                cells.append(cell)
+                found += 1
+                if found >= wanted:
+                    return
+
+    for i, paths in enumerate(groups):
+        remaining = quota + (i < extra)
+        if pilot:
+            paths = [paths[j] for j in rng.permutation(len(paths))]
+        count_before = len(cells)
+        for j, path in enumerate(paths):
+            if not remaining:
+                break
+            wanted = (remaining + len(paths) - j - 1) // (len(paths) - j) if pilot else remaining
+            before = len(cells)
+            scan(path, wanted)
+            remaining -= len(cells) - before
+        if pilot:
+            if remaining:
+                raise ValueError(f"Shard input {args.shards[i]} is short by {remaining} eligible stacks.")
+            print(f"Imported {len(cells) - count_before} recipes from {args.shards[i]}", flush=True)
+    if pilot:
+        assign_pilot_splits(cells)
     if set(c["split"] for c in cells) != {"train", "val", "test"}:
         raise ValueError("Not enough distinct core families to populate all splits.")
     used = sorted({row["material"] for cell in cells for row in cell["full_stack"]})
-    manifest = {"grid_nm": args.grid, "coating": {"materials": used}, "nk": {
+    manifest = {"grid_nm": args.grid, "coating": {"materials": used, **limits}, "nk": {
         name: str((args.materials_dir / f"{name}.csv").resolve()) for name in used}, "cells": cells}
+    if pilot:
+        manifest["views"] = [{"side": side, "angle_deg": 0, "polarization": "unpolarized"}
+                             for side in ("front", "rear")]
+        print("Split counts:", {s: sum(c["split"] == s for c in cells) for s in ("train", "val", "test")}, flush=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     OmegaConf.save(OmegaConf.create(manifest), args.output)
     print(f"Imported {len(cells)} recipes; stored spectra will be recomputed at training time.")
@@ -381,6 +478,8 @@ def main():
     search_parser.add_argument("--proposal-order", choices=("incident-first", "core-outward"), default="incident-first")
     search_parser.add_argument("--proposal-seconds", type=float, default=None)
     sample_parser.add_argument("--mode", choices=("front", "rear", "both"), default="both")
+    sample_parser.add_argument("--require-held-out", action="store_true", help="Reject cores seen in train or validation.")
+    eval_parser.add_argument("--benchmark-budget", type=int, default=0, help="Compare plain and model-seeded search.")
     for name, default in (("epochs", 20), ("bins", 80), ("slack", 16), ("width", 64),
                           ("blocks", 2), ("heads", 4), ("points", 32), ("candidates", 24)):
         train_parser.add_argument("--" + name, type=int, default=default)
@@ -390,6 +489,7 @@ def main():
     import_parser.add_argument("--tokens", type=Path, required=True)
     import_parser.add_argument("--materials-dir", type=Path, required=True)
     import_parser.add_argument("--grid", nargs=3, type=float, default=[420, 850, 65])
+    import_parser.add_argument("--balanced-pilot", action="store_true", help="Balance shard inputs and group family splits.")
     args = parser.parse_args()
     if args.action == "import-shards":
         import_shards(args)
@@ -397,6 +497,8 @@ def main():
     for key in ("threads", "epochs", "batch_size", "mc", "steps", "points", "bins"):
         if getattr(args, key, 1) < 1:
             parser.error(f"--{key.replace('_', '-')} must be positive")
+    if getattr(args, "benchmark_budget", 0) < 0:
+        parser.error("--benchmark-budget must be nonnegative")
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     cases = load_cases(args.recipe)
@@ -414,6 +516,9 @@ def main():
         model, checkpoint = load_model(args)
         if args.action == "sample":
             case = cases[args.cell]
+            if args.require_held_out and (case.family in checkpoint["train_families"]
+                                          or case.optical_identity() in checkpoint["train_core_ids"]):
+                raise ValueError(f"Test cell overlaps training or validation: {case.name}")
             if args.mode != "both":
                 flags = tuple(enabled and args.mode == side for enabled, side in zip(case.limits.enabled, ("front", "rear")))
                 case = replace(case, limits=replace(case.limits, enabled=flags))
