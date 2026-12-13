@@ -9,8 +9,8 @@ from safetensors.torch import save_file
 from optollama.data.solar_coating_shards import (
     BINS, DZ, FORMAT, PAD, batch_conditions, coating_label, coherent_rat, family_id,
 )
-from optollama.evaluation.solar_coating import FixedCell, FixedCoreTMM, Layer, View
-from scripts.train_fixed_core_shards import train
+from optollama.evaluation.solar_coating import Coating, FixedCell, FixedCoreTMM, Layer, View
+from scripts.train_fixed_core_shards import benchmark, train
 
 
 def test_normal_incidence_coherent_batch_matches_reference():
@@ -103,3 +103,29 @@ def test_exact_mid_shard_resume(tmp_path):
     assert a["state"] == b["state"]
     for key in a["weights"]:
         torch.testing.assert_close(a["weights"][key], b["weights"][key], atol=0, rtol=0)
+
+
+def test_benchmark_writes_invalid_proposal_counts(tmp_path, monkeypatch):
+    pytest.importorskip("tmm")
+    wl = np.linspace(400, 870, 5)
+    nk = np.array([np.full(len(wl), 1.5 + 0j), np.full(len(wl), 2 + 0j)])
+    plan = {"id": "test-plan", "format": FORMAT, "materials": ["a", "b"], "wavelength_nm": wl.tolist(),
+            "nk": np.stack((nk.real, nk.imag), -1).tolist()}
+    manifest = {"format": FORMAT, "id": "test-manifest", "plan_id": plan["id"],
+                "parts": {"test": [{"path": "test.safetensors", "rows": 1}]}}
+    for name, value in (("plan.json", plan), ("manifest.json", manifest)):
+        (tmp_path / name).write_text(json.dumps(value), encoding="utf-8")
+    save_file({"core_material": torch.tensor([[0]], dtype=torch.uint8), "core_nm": torch.tensor([[60.]]),
+               "fields": torch.full((1, 2, BINS), PAD, dtype=torch.uint8),
+               "rat": torch.full((1, 2, len(wl), 3), 1 / 3, dtype=torch.float16),
+               "source_file": torch.tensor([2]), "source_row": torch.tensor([42])}, tmp_path / "test.safetensors")
+    proposals = [Coating(), Coating(front=(Layer("a", 30),)), Coating(front=(Layer("a", 5),)),
+                 Coating(front=(Layer("a", 160),), rear=(Layer("b", 160),))]
+    monkeypatch.setattr("scripts.solar_coating.load_model", lambda args: (None, {"dataset_id": manifest["id"]}))
+    monkeypatch.setattr("scripts.solar_coating.proposals_from_model", lambda *args: (proposals, 0.0))
+    out = tmp_path / "held-out-optics.json"
+    benchmark(Namespace(data=tmp_path, out=out, samples=1, seed=4, budget=2, mc=4, steps=4))
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["rows"][0]["source"] == "2:42"
+    assert report["proposal_counts"] == {"empty": 1, "valid_nonempty": 1, "invalid_nonempty": 2,
+                                         "over_layer_count": 0, "out_of_layer_thickness": 1, "over_total_thickness": 1}

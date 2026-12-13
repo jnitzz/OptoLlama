@@ -234,7 +234,7 @@ def benchmark(args):
                         totals["invalid_nonempty"] += 1
                         totals["over_layer_count"] += max(len(candidate.front), len(candidate.rear)) > limits.max_layers
                         totals["out_of_layer_thickness"] += any(not limits.min_nm <= x.thickness_nm <= limits.max_nm for x in films)
-                        totals["over_total_thickness"] += candidate.thicknesses().sum() > limits.max_added_nm
+                        totals["over_total_thickness"] += int(candidate.thicknesses().sum() > limits.max_added_nm)
                 scores = compare_search(case, objective, generated, args.seed + len(results), args.budget)
                 results.append({"source": key, **scores})
     args.out.parent.mkdir(parents=True, exist_ok=True)
