@@ -1,0 +1,207 @@
+from argparse import Namespace
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import yaml
+
+from optollama.data.anchored_design import Goal, batch_conditions, load_recipe
+from optollama.data.anchored_design_pilot import FAMILIES, pilot_example
+from optollama.data.anchored_design_shards import ShardedDesignData, build_task, finalize, make_plan
+from optollama.data.solar_coating_shards import write_json_atomic
+from optollama.model.anchored_depth_field_dfm import budgeted_capacity
+from scripts.anchored_design import build, infer, read_checkpoint, train
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def recipe():
+    return load_recipe(ROOT / "configs/anchored_depth_field_example.yaml")
+
+
+@pytest.fixture
+def config():
+    data = yaml.safe_load((ROOT / "configs/anchored_depth_field_pilot.yaml").read_text())
+    data["model"].update(d_model=32, n_blocks=1, spectrum_encoder_blocks=1)
+    data["pilot"].update(train_examples=6, val_examples=3, wavelength_points=12)
+    return data
+
+
+def test_assembly_locks_order_continuous_bounds_and_void(recipe):
+    a, b, c = recipe.anchors
+    result = recipe.assemble(((0, 0, 2, -1), (1,), (), ()), (a.layer.thickness_nm, b.layer.thickness_nm, 72.1567))
+    assert [name for name, _ in result] == ["generated/0/0", "generated/0/1", "cover", "generated/1/0", "absorber", "rear-spacer"]
+    assert result[2][1] is a.layer and result[4][1] is b.layer
+    assert not result[2][1].coherent and result[5][1].thickness_nm == 72.1567
+    with pytest.raises(ValueError, match="anchor cover"):
+        recipe.assemble(((), (), (), ()), (500001, 34.75, 80))
+    with pytest.raises(ValueError, match="rear-spacer"):
+        recipe.assemble(((), (), (), ()), (500000, 34.75, 71))
+    with pytest.raises(ValueError, match="closed"):
+        recipe.assemble(((), (), (0,), ()), (500000, 34.75, 80))
+    with pytest.raises(ValueError, match="trailing VOID"):
+        recipe.assemble(((0, -1, 0), (), (), ()), (500000, 34.75, 80))
+    with pytest.raises(ValueError, match="budget"):
+        replace(recipe, budget_bins=2).assemble(((0, 0, 0), (), (), ()), (500000, 34.75, 80))
+
+
+def test_named_goal_never_binds_by_material_and_rear_order(recipe):
+    pytest.importorskip("tmm")
+    stack = recipe.assemble(((2, 2, 2), (), (), ()), (500000, 34.75, 80))
+    result = recipe.optics(stack)
+    assert np.allclose(result.rat.sum(-1), 1)
+    assert np.allclose(result.rat[..., 1], result.layer_absorption.sum(-1))
+    named = replace(recipe.goals[-1], view=1)
+    assert np.allclose(recipe.goal_curve(named, stack, result), result.layer_absorption[1, :, 2])
+    assert not np.allclose(recipe.goal_curve(named, stack, result), result.layer_absorption[1, :, 0])
+    flipped = replace(recipe, views=(replace(recipe.views[1], side="front"),), goals=(), media=recipe.media[::-1])
+    assert np.allclose(result.layer_absorption[1], flipped.optics(stack[::-1]).layer_absorption[0, :, ::-1])
+    with pytest.raises(ValueError, match="protected"):
+        replace(recipe, goals=(replace(named, layer_ids=("provisional",)),))
+    goal = Goal(1, "layer_A", "min", "band_mean", (.99,), ("cover", "absorber"))
+    assert replace(recipe, goals=(goal,)).score(stack, result)[1][0]["violated"]
+
+
+def test_empty_interface_and_all_closed_batch(recipe, config):
+    pytest.importorskip("tmm")
+    bare = replace(recipe, draft=(), media=("air", "glass"), goals=(recipe.goals[0],), closed_gaps=(0,), budget_bins=0)
+    out = bare.optics(())
+    assert out.rat[0, 0, 0] == pytest.approx(((1 - 1.53) / (1 + 1.53)) ** 2)
+    assert out.layer_absorption.shape == (2, 24, 0)
+    model = build(config).eval()
+    b = batch_conditions([bare], model.max_candidates)
+    sampled = model.sample(b, steps=2, generator=torch.Generator().manual_seed(7))
+    assert sampled["capacity"].sum().item() == 0
+    assert (sampled["fields"] == -1).all()
+    assert bare.assemble((sampled["fields"][0, 0].tolist(),), ()) == ()
+
+
+def test_patch_padding_isolated_and_gaps_attend_jointly(recipe, config):
+    model = build(config).eval()
+    b = batch_conditions([recipe], model.max_candidates)
+    cond = model.conditions(b)
+    length = torch.tensor([[5, 3, 0, 2]])
+    x = torch.zeros(1, 4, 8, dtype=torch.long)
+    time = torch.tensor([.44])
+    original = model.denoise(x, length, length, time, cond)
+    grown = torch.full((1, 4, 12), model.mask_id)
+    valid = torch.arange(12) < length[..., None]
+    grown[valid] = 0
+    alternative = model.denoise(grown, length, length, time, cond)
+    assert torch.allclose(original[valid[..., :8]], alternative[valid], atol=2e-6)
+    x[0, 3, :2] = 1
+    revised = model.denoise(x, length, length, time, cond)
+    assert not torch.allclose(original[0, 0, :5, :4], revised[0, 0, :5, :4])
+
+
+def test_capacity_partition_reproducibility_and_final_void(recipe, config, monkeypatch):
+    model = build(config).eval()
+    b = batch_conditions([recipe, recipe], model.max_candidates)
+    cap = budgeted_capacity(torch.tensor([[3, 4, 0, 0]]), b["gap_open"][:1], torch.tensor([12]), 12)
+    assert cap.tolist() == [[5, 6, 0, 1]]
+    original = model._partition
+    calls = []
+
+    def traced(*args):
+        ids, n = original(*args)
+        calls.append(ids)
+        assert ids.max() < n and torch.equal(ids[:, ::4].repeat_interleave(4, dim=1), ids)
+        return ids, n
+
+    monkeypatch.setattr(model, "_partition", traced)
+    parts = []
+    for _ in range(2):
+        parts.append(model.sample(b, steps=4, generator=torch.Generator().manual_seed(229)))
+    assert len(calls) == 2 and torch.equal(calls[0], calls[1])
+    assert all(torch.equal(value, parts[1][name]) for name, value in parts[0].items())
+    assert (parts[0]["capacity"].sum(1) <= b["budget"]).all()
+    assert (parts[0]["fields"][:, 2] == -1).all()
+    for sample in parts[0]["fields"].tolist():
+        recipe.assemble(sample, (500000, 34.75, 80))
+
+
+def test_loss_empty_batch_and_family_holdout(config, recipe):
+    from optollama.data.anchored_design import Example
+
+    model = build(config)
+    bare = replace(recipe, draft=(), goals=(recipe.goals[0],), closed_gaps=(0,), budget_bins=0)
+    b = batch_conditions([bare], model.max_candidates, examples=[Example(bare, ((),), (), "empty")])
+    output = model.training_loss(b)
+    assert torch.isfinite(output["loss"]) and output["material_loss"].item() == 0
+    output["loss"].backward()
+    assert set(FAMILIES["test"]).isdisjoint(FAMILIES["train"])
+
+
+def test_resume_matches_continuous_training_and_outputs_tmm(tmp_path, config, recipe):
+    pytest.importorskip("tmm")
+    cfg = tmp_path / "model.yaml"
+    cfg.write_text(yaml.safe_dump(config))
+    common = dict(config=cfg, device="cpu", epochs=1, batch_size=2, save_every=1, resume=None)
+    train(Namespace(**common, max_steps=1, out=tmp_path / "resume"))
+    source = tmp_path / "resume" / "progress.pt"
+    train(Namespace(**(common | {"resume": source}), max_steps=3, out=source.parent))
+    train(Namespace(**common, max_steps=3, out=tmp_path / "reference"))
+    a, b = read_checkpoint(source), read_checkpoint(tmp_path / "reference" / "progress.pt")
+    assert a["epoch"] == 1 and a["batch_index"] == 0 and a["step"] == 3
+    assert a["history"] == b["history"]
+    assert all(torch.equal(value, b["model"][name]) for name, value in a["model"].items())
+    model = build(config).eval()
+    model.load_state_dict(a["model"])
+    data = infer(model, recipe, Namespace(device="cpu", mc=2, steps=3, temperature=.5), seed=12)
+    write_json_atomic(tmp_path / "sample.json", data)
+    assert len(data["candidates"]) == 2
+    for row in data["candidates"]:
+        assert len(row["rat"][0]) == len(recipe.wavelengths)
+        assert sum(row["capacity_bins"]) <= recipe.budget_bins
+        assert [x["id"] for x in row["stack"] if x["id"] in {"cover", "absorber", "rear-spacer"}] == ["cover", "absorber", "rear-spacer"]
+    ex = pilot_example(5, "test", seed=3, bins=128, points=12)
+    assert ex.family.startswith("test-")
+
+
+def test_cpu_array_shards_scan_every_row_and_resume(tmp_path, config):
+    pytest.importorskip("tmm")
+    root = tmp_path / "data"
+    plan = make_plan(root, config, 7, 3, 3)
+    assert [p["rows"] for p in plan["tasks"]] == [3, 3, 1, 3]
+    with pytest.raises(FileNotFoundError, match="task 0"):
+        finalize(root)
+    for i in [3, 2, 0, 1]:
+        build_task(root, i, 1)
+    assert build_task(root, 0, 1).name == "part-00000.safetensors"
+    assert finalize(root)["rows"] == {"train": 7, "val": 3}
+    data = ShardedDesignData(root, config, 2, "cpu")
+    sequence = list(data.batches("train", 0))
+    resumed = list(data.batches("train", 0, start=1))
+    assert sum(count for _, count in sequence) == 7
+    assert sum(count for _, count in data.batches("val", 0)) == 3
+    assert len(sequence) == data.num_batches("train") == 5
+    for (a, n), (b, m) in zip(sequence[1:], resumed, strict=True):
+        assert n == m and all(torch.equal(value, b[key]) for key, value in a.items())
+    for b, _ in sequence:
+        assert torch.equal((b["fields"] < config["model"]["max_candidates"]).sum(-1), b["lengths"])
+
+    cfg = tmp_path / "model.yaml"
+    cfg.write_text(yaml.safe_dump(config))
+    run = tmp_path / "run"
+    base = dict(config=cfg, data=root, device="cpu", epochs=1, batch_size=2, save_every=1, out=run)
+    train(Namespace(**base, resume=None, max_steps=2))
+    progress = run / "progress.pt"
+    assert read_checkpoint(progress)["batch_index"] == 2
+    train(Namespace(**base, resume=progress, max_steps=None))
+    assert read_checkpoint(progress)["step"] == 5
+    with pytest.raises(ValueError, match="geometry"):
+        ShardedDesignData(root, config | {"pilot": config["pilot"] | {"seed": 2}}, 2, "cpu")
+
+
+def test_diverse_families_use_fixed_topology_partitions():
+    pytest.importorskip("tmm")
+    from optollama.data.solar_coating_shards import family_split
+
+    for split in ("train", "val", "test"):
+        sample = pilot_example(7, split, seed=414, bins=2000, points=12, diverse=True)
+        assert family_split(int(sample.family.split("-")[1])) == split
+        assert len(sample.recipe.candidates) == 12
+        assert sample.recipe.budget_bins == 2000

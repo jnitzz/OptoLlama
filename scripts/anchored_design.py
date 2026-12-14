@@ -1,0 +1,281 @@
+#!/usr/bin/env python
+"""Train the independent anchored DFM pilot and score raw proposals with exact TMM."""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from dataclasses import asdict, replace
+from functools import lru_cache
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+import torch
+import yaml
+
+from optollama.data.anchored_design import DZ_NM, Goal, batch_conditions, load_recipe
+from optollama.data.anchored_design_pilot import pilot_example
+from optollama.data.anchored_design_shards import ShardedDesignData
+from optollama.data.solar_coating_shards import write_json_atomic
+from optollama.model.anchored_depth_field_dfm import AnchoredDepthFieldDFM
+from optollama.model.open_vocab_depth_field import OpenVocabularyDepthFieldConfig
+from optollama.model.open_vocab_depth_field_dfm import DiscreteFlowConfig
+
+FORMAT = "anchored-depth-field-dfm-v1"
+
+
+def build(conf):
+    model = OpenVocabularyDepthFieldConfig.from_dict(conf["model"])
+    if model.depth_bins < 8 or model.depth_bins > 2000:
+        raise ValueError("Set model.depth_bins between 8 and 2000 for the 5 nm editable grid.")
+    return AnchoredDepthFieldDFM(model, DiscreteFlowConfig.from_dict(conf["flow"]), conf["revision"], conf.get("context_tokens", 12))
+
+
+def pilot(conf, split, index):
+    p = conf["pilot"]
+    return pilot_example(index, split, seed=p["seed"], bins=conf["model"]["depth_bins"], points=p["wavelength_points"],
+                         diverse=p.get("diverse", False))
+
+
+def read_checkpoint(path):
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if state.get("format") != FORMAT:
+        raise ValueError("This checkpoint is not an anchored depth-field pilot.")
+    return state
+
+
+def save_checkpoint(path, payload):
+    temp = path.with_suffix(".tmp")
+    torch.save(payload, temp)
+    temp.replace(path)
+
+
+def train(args):
+    conf = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    p = conf["pilot"]
+    if min(p["train_examples"], p["val_examples"], args.batch_size, args.epochs, args.save_every) < 1:
+        raise ValueError("Examples, batch size, epochs, and checkpoint interval must be positive.")
+    if p["wavelength_points"] < 8:
+        raise ValueError("The pilot requires at least eight wavelength points.")
+    data_path = getattr(args, "data", None)
+    if p.get("require_shards", False) and data_path is None:
+        raise ValueError("This configuration requires --data pointing to finalized training shards.")
+    dataset = ShardedDesignData(data_path, conf, args.batch_size, args.device) if data_path else None
+    dataset_id = dataset.id if dataset else None
+    device_type = torch.device(args.device).type
+    bf16 = bool(conf.get("training", {}).get("bf16", False))
+    if bf16 and (device_type != "cuda" or not torch.cuda.is_bf16_supported()):
+        raise ValueError("This config requires BF16-capable CUDA. Set training.bf16=false for a CPU smoke configuration.")
+    max_steps = args.max_steps
+    if max_steps is not None and max_steps <= 0:
+        raise ValueError("--max-steps is a positive absolute update limit.")
+    log_every = getattr(args, "log_every", 100)
+    if log_every < 1:
+        raise ValueError("--log-every must be positive.")
+    args.out.mkdir(parents=True, exist_ok=True)
+    output = args.out / "progress.pt"
+    if output.exists() and not args.resume:
+        raise ValueError("The run already has progress.pt; use --resume or a new output directory.")
+    torch.manual_seed(p["seed"])
+    model = build(conf).to(args.device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=p["learning_rate"])
+    gen = torch.Generator(device=args.device).manual_seed(p["seed"] + 41)
+    step, epoch, batch_index, history = 0, 0, 0, []
+    totals = {"loss": 0., "material_loss": 0., "length_loss": 0., "anchor_loss": 0.}
+    if args.resume:
+        state = read_checkpoint(args.resume)
+        if (state["config"] != conf or state["batch_size"] != args.batch_size or state["device_type"] != device_type
+                or state.get("dataset_id") != dataset_id):
+            raise ValueError("Resume requires the original config, batch size, device type, and dataset manifest.")
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        gen.set_state(state["generator"])
+        torch.set_rng_state(state["torch_rng"])
+        if state["cuda_rng"] is not None:
+            torch.cuda.set_rng_state(state["cuda_rng"], args.device)
+        step, epoch, batch_index = state["step"], state["epoch"], state["batch_index"]
+        history, totals = state["history"], state["totals"]
+
+    def save():
+        save_checkpoint(output, dict(format=FORMAT, config=conf, model=model.state_dict(), optimizer=optimizer.state_dict(),
+                        step=step, epoch=epoch, batch_index=batch_index, history=history, totals=totals, batch_size=args.batch_size,
+                        dataset_id=dataset_id, device_type=device_type, generator=gen.get_state(), torch_rng=torch.get_rng_state(),
+                        cuda_rng=torch.cuda.get_rng_state(args.device) if device_type == "cuda" else None))
+        write_json_atomic(args.out / "history.json", history)
+
+    @lru_cache(maxsize=p.get("cache_examples", 512))
+    def get(split, index):
+        return pilot(conf, split, index)
+
+    counts = dataset.manifest["rows"] if dataset else {split: p[f"{split}_examples"] for split in ("train", "val")}
+    num_batches = dataset.num_batches("train") if dataset else (counts["train"] + args.batch_size - 1) // args.batch_size
+
+    def batches(split, epoch, start=0):
+        if dataset:
+            yield from dataset.batches(split, epoch, start)
+            return
+        order = np.arange(counts[split])
+        if split == "train":
+            order = np.random.default_rng(p["seed"] + epoch).permutation(order)
+        for offset in range(start * args.batch_size, len(order), args.batch_size):
+            examples = [get(split, int(i)) for i in order[offset:offset + args.batch_size]]
+            yield batch_conditions([e.recipe for e in examples], model.max_candidates, args.device, examples), len(examples)
+
+    def loss(b, rng):
+        with torch.autocast(device_type, dtype=torch.bfloat16, enabled=bf16):
+            return model.training_loss(b, generator=rng, length_weight=p["length_weight"], anchor_weight=p["anchor_weight"])
+
+    print(f"Anchored DFM: {sum(p.numel() for p in model.parameters()):,} parameters; train={counts['train']:,}, "
+          f"val={counts['val']:,}, device={args.device}, bf16={bf16}, resume_step={step}", flush=True)
+    while epoch < args.epochs:
+        if max_steps is not None and step >= max_steps and batch_index < num_batches:
+            break
+        model.train()
+        for b, _ in batches("train", epoch, batch_index):
+            optimizer.zero_grad(set_to_none=True)
+            losses = loss(b, gen)
+            if not torch.isfinite(losses["loss"]):
+                raise FloatingPointError(f"Non-finite training loss at step {step + 1}; latest good checkpoint was retained.")
+            losses["loss"].backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            optimizer.step()
+            step, batch_index = step + 1, batch_index + 1
+            for name in totals:
+                totals[name] += float(losses[name].detach())
+            if step % args.save_every == 0:
+                save()
+            if step % log_every == 0:
+                print(f"Epoch {epoch + 1}/{args.epochs} batch {batch_index}/{num_batches} step={step} "
+                      + " ".join(f"{name}={value / batch_index:.5f}" for name, value in totals.items()), flush=True)
+            if max_steps is not None and step >= max_steps:
+                break
+        if batch_index < num_batches:
+            break
+        model.eval()
+        valid = {name: 0. for name in totals}
+        val_rng = torch.Generator(device=args.device).manual_seed(p["seed"] + 9)
+        with torch.no_grad():
+            for b, count in batches("val", epoch):
+                for name, value in loss(b, val_rng).items():
+                    valid[name] += float(value) * count
+        history.append(dict(epoch=epoch + 1, step=step, train={k: v / batch_index for k, v in totals.items()},
+                            val={k: v / counts["val"] for k, v in valid.items()}))
+        print(history[-1], flush=True)
+        epoch, batch_index = epoch + 1, 0
+        totals = dict.fromkeys(totals, 0.)
+        save()
+    save()
+    print(f"Saved {output} (epoch={epoch}, step={step}, next_batch={batch_index})", flush=True)
+
+
+def infer(model, recipe, args, *, seed, spectra=True):
+    if recipe.budget_bins > model.depth_bins:
+        raise ValueError(f"This checkpoint supports at most {model.depth_bins * DZ_NM} nm of editable depth.")
+    if args.mc < 1:
+        raise ValueError("MC count must be positive.")
+    batch = batch_conditions([recipe] * args.mc, model.max_candidates, args.device)
+    gen = torch.Generator(device=args.device).manual_seed(seed)
+    start = perf_counter()
+    result = model.sample(batch, steps=args.steps, temperature=args.temperature, generator=gen)
+    output = {k: v.cpu().numpy() for k, v in result.items()}
+    sample_secs = perf_counter() - start
+    start = perf_counter()
+    anchor_idx = [j for j, layer in enumerate(recipe.draft) if layer.lock != "editable"]
+    records = []
+    for i, fields in enumerate(output["fields"]):
+        predicted_anchor_nm = output["anchor_nm"][i, anchor_idx]
+        # Never pass exact nominal values through a float32 model tensor.
+        native = [a.layer.thickness_nm if a.lock == "exact" else float(np.clip(nm, *a.bounds_nm))
+                  for a, nm in zip(recipe.anchors, predicted_anchor_nm, strict=True)]
+        stack = recipe.assemble(fields, native)
+        optical = recipe.optics(stack)
+        score, goals = recipe.score(stack, optical)
+        rows = [dict(id=name, **asdict(layer)) for name, layer in stack]
+        rec = dict(index=i, score=score, gap_hint_bins=output["hints"][i].tolist(), capacity_bins=output["capacity"][i].tolist(),
+                   occupied_bins=(fields >= 0).sum(1).tolist(), stack=rows, goals=goals,
+                   thin_generated_layers=sum(row["id"].startswith("generated/") and row["thickness_nm"] < 10 for row in rows),
+                   bounds_violated=sum(row["violated"] for row in goals))
+        if spectra:
+            rec.update(rat=optical.rat.tolist(), layer_absorption=optical.layer_absorption.tolist())
+        records.append(rec)
+    return dict(candidates=sorted(records, key=lambda x: (x["bounds_violated"], x["score"])),
+                wavelengths_nm=recipe.wavelengths.tolist(), views=[asdict(v) for v in recipe.views],
+                sample_seconds=sample_secs, tmm_and_scoring_seconds=perf_counter() - start)
+
+
+def evaluate(args):
+    state = read_checkpoint(args.checkpoint)
+    conf = state["config"]
+    model = build(conf).to(args.device).eval()
+    model.load_state_dict(state["model"])
+    if args.action == "sample":
+        report = infer(model, load_recipe(args.recipe), args, seed=args.seed)
+        print(f"Best candidate: score={report['candidates'][0]['score']:.6f}, "
+              f"bounds violated={report['candidates'][0]['bounds_violated']}")
+    else:
+        if args.examples < 1:
+            raise ValueError("Benchmark example count must be positive.")
+        rows, groups = [], defaultdict(list)
+        pair = None
+        for i in range(args.examples):
+            ex = pilot(conf, "test", i)
+            r = ex.recipe
+            result = infer(model, r, args, seed=args.seed + i)
+            best = result["candidates"][0]
+            reference = r.assemble(ex.fields, ex.anchor_nm)
+            errors = np.abs(np.asarray(best["rat"]) - r.optics(reference).rat)
+            best["full_grid_rat_mae"] = float(errors.mean())
+            group = ("no_anchors", "one_anchor", "multiple_anchors")[min(len(r.anchors), 2)]
+            groups[group].append(best["full_grid_rat_mae"])
+            rows.append(dict(family=ex.family, group=group, reference=[dict(id=k, **asdict(layer)) for k, layer in reference], **result))
+            absorber = next((a for a in r.anchors if a.layer.role == "absorber"), None)
+            if pair is None and absorber:
+                levels = [.02, .10]
+                pair = {"layer_id": absorber.id, "example": i, "cases": []}
+                identity = (absorber.id,)
+                for floor in levels:
+                    goal = Goal(0, "layer_A", "min", "band_mean", (floor,), identity)
+                    prompt = replace(r, goals=tuple(g for g in r.goals if g.channel != "layer_A") + (goal,))
+                    new = infer(model, prompt, args, seed=args.seed + i)["candidates"][0]
+                    pair["cases"].append(dict(requested_floor=floor, achieved=new["goals"][-1]["value"], selected=new))
+        report = dict(examples=len(rows), groups={k: dict(n=len(v), full_grid_rat_mae=float(np.mean(v))) for k, v in groups.items()},
+                      counterfactual_absorber_floor=pair, rows=rows)
+        print(report["groups"], flush=True)
+    report.update(checkpoint=str(args.checkpoint), checkpoint_step=state["step"], steps=args.steps, mc=args.mc, temperature=args.temperature)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(args.out, report)
+    print(f"Saved {args.out}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    t = sub.add_parser("train")
+    t.add_argument("--config", type=Path, default=Path("configs/anchored_depth_field_pilot.yaml"))
+    t.add_argument("--resume", type=Path)
+    t.add_argument("--data", type=Path, help="Use finalized exact-TMM training/validation shards.")
+    t.add_argument("--epochs", type=int, default=10)
+    t.add_argument("--batch-size", type=int, default=8)
+    t.add_argument("--save-every", type=int, default=10)
+    t.add_argument("--log-every", type=int, default=100)
+    t.add_argument("--max-steps", type=int)
+    s = sub.add_parser("sample")
+    s.add_argument("--recipe", type=Path, required=True)
+    b = sub.add_parser("benchmark")
+    b.add_argument("--examples", type=int, default=12)
+    for p in (s, b):
+        p.add_argument("--checkpoint", type=Path, required=True)
+        p.add_argument("--steps", type=int, default=16)
+        p.add_argument("--mc", type=int, default=4)
+        p.add_argument("--temperature", type=float, default=.5)
+        p.add_argument("--seed", type=int, default=42)
+    for p in (t, s, b):
+        p.add_argument("--out", type=Path, required=True)
+        p.add_argument("--device", default="cpu")
+    args = parser.parse_args()
+    (train if args.action == "train" else evaluate)(args)
+
+
+if __name__ == "__main__":
+    main()

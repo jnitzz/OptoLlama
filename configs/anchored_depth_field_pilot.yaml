@@ -1,0 +1,35 @@
+# Small, fresh training run on generic synthetic optical families.
+model:
+  spectrum_shape: [2, 24]  # Goal value and spectral weight; queries carry wavelength coordinates.
+  depth_bins: 128            # Editable cap for this pilot: 640 nm. Anchors are excluded.
+  depth_patch_size: 4
+  max_candidates: 12
+  d_model: 96
+  n_blocks: 3
+  n_heads: 4
+  ffn_multiplier: 2.0
+  spectrum_encoder_blocks: 2
+  spectrum_encoder_heads: 4
+  query_spectrum: true
+  candidate_cross_attention: true
+  fp32_attention: true
+flow:
+  SOURCE_MODE: block
+  SOURCE_MASK_PROB: 1.0
+  SOURCE_VOID_PROB: 0.0
+  SOURCE_MATERIAL_PROB: 0.0
+  BLOCK_RANGES: [[8, 16], [16, 64], [64, 128]]
+  BLOCK_SCALE_PROBS: [0.3333333333, 0.3333333333, 0.3333333334]
+revision:
+  SLACK_BINS: 12
+  HINT_JITTER_BINS: 6
+context_tokens: 12
+pilot:
+  seed: 414
+  wavelength_points: 24
+  train_examples: 384
+  val_examples: 48
+  cache_examples: 512
+  learning_rate: 0.0004
+  length_weight: 0.1
+  anchor_weight: 0.1

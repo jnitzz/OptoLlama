@@ -1,0 +1,25 @@
+# Generic example, deliberately unrelated to the measured solar cell.
+wavelengths_nm: [380, 400, 420, 440, 460, 480, 500, 520, 540, 560, 580, 600, 620, 640, 660, 680, 700, 740, 780, 820, 860, 900, 950, 1000]
+materials:
+  air: [1, 0]
+  low: [1.43, 0]
+  high: [2.25, 0]
+  lossy: [2.04, 0.07]
+  glass: [1.53, 0]
+candidates: [low, high, lossy, glass]
+editable_budget_nm: 450
+media: [air, air]
+views:
+  - {side: front, angle_deg: 0, polarization: unpolarized}
+  - {side: rear, angle_deg: 30, polarization: p}
+draft:
+  - {id: cover, material: glass, thickness_nm: 500000, coherent: false, lock: exact}
+  - {id: provisional, material: high, thickness_nm: 57, lock: editable}
+  - {id: absorber, material: lossy, thickness_nm: 34.75, role: absorber, lock: exact}
+  - {id: rear-spacer, material: low, thickness_nm: 80, lock: bounded, bounds_nm: [72, 90]}
+# Gaps are indexed from 0, before the first anchor. Omitting this keeps every gap open.
+closed_gaps: [2]
+goals:
+  - {channel: T, view: 0, values: 0.72, window_nm: [420, 740]}
+  - {channel: R, view: 1, mode: max, values: 0.20, window_nm: [480, 780]}
+  - {channel: layer_A, view: 0, layer_ids: [absorber], mode: min, reduction: band_mean, values: 0.05, window_nm: [420, 740]}

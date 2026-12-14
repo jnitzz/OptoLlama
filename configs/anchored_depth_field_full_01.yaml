@@ -1,0 +1,38 @@
+# Larger fresh Anchored DFM. Use the finalized CPU-traced dataset, not the pilot checkpoint.
+model:
+  spectrum_shape: [2, 64]
+  depth_bins: 2000
+  depth_patch_size: 4
+  max_candidates: 24
+  d_model: 512
+  n_blocks: 8
+  n_heads: 8
+  ffn_multiplier: 4.0
+  spectrum_encoder_blocks: 3
+  spectrum_encoder_heads: 8
+  query_spectrum: true
+  candidate_cross_attention: true
+  fp32_attention: true
+flow:
+  SOURCE_MODE: block
+  SOURCE_MASK_PROB: 1.0
+  SOURCE_VOID_PROB: 0.0
+  SOURCE_MATERIAL_PROB: 0.0
+  BLOCK_RANGES: [[8, 16], [16, 64], [64, 128]]
+  BLOCK_SCALE_PROBS: [0.3333333333, 0.3333333333, 0.3333333334]
+revision:
+  SLACK_BINS: 64
+  HINT_JITTER_BINS: 32
+context_tokens: 24
+training:
+  bf16: true
+pilot:  # Same dataset schema as the pilot, with a larger, topology-held-out population.
+  seed: 414
+  wavelength_points: 64
+  train_examples: 1000000
+  val_examples: 10240
+  diverse: true
+  require_shards: true
+  learning_rate: 0.00015
+  length_weight: 0.1
+  anchor_weight: 0.1

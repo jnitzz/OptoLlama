@@ -1,0 +1,242 @@
+"""Joint Patch4 discrete flow over editable gaps between immutable layers."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from .depth_field_diffusion import attention_forward
+from .open_vocab_depth_field_dfm import dfm_step_flip_probability
+from .open_vocab_depth_field_length import OpenVocabularyRevisableLengthDFM, active_bins
+
+
+def budgeted_capacity(required, opened, budget, slack):
+    """Share spare capacity across open gaps without exceeding the global budget."""
+    rank = opened.long().cumsum(1) - 1
+    count = opened.sum(1, keepdim=True).clamp_min(1)
+    spare = (budget - required.sum(1)).clamp_min(0)[:, None]
+    extra = (spare // count + (rank < spare % count)).clamp_max(slack)
+    return required + torch.where(opened, extra, 0)
+
+
+class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
+    """Reuse Run 09's Patch4 backbone, endpoint pointer and VOID prefix decoder."""
+
+    process = "anchored_depth_field_dfm"
+
+    def __init__(self, config, flow, revision, context_tokens=12):
+        super().__init__(config, flow, {"REVISION": revision})
+        d = self.d_model
+        if config.spectrum_shape[0] != 2 or context_tokens <= 0:
+            raise ValueError("Anchored queries need value and weight channels and positive context token count.")
+        # View metadata is carried per goal instead of one angle/polarization per design.
+        del self.optical_condition
+        self.layer_meta = nn.Linear(7, d)
+        self.goal_meta = nn.Linear(15, d)
+        self.media_meta = nn.Linear(2 * d, d)
+        self.layout_meta = nn.Linear(4, d)
+        self.gap_meta = nn.Linear(3, d)
+        self.layer_condition = nn.MultiheadAttention(d, config.n_heads, batch_first=True)
+        self.context_pool = nn.Parameter(torch.randn(context_tokens, d) * .02)
+        self.context_attention = nn.MultiheadAttention(d, config.n_heads, batch_first=True)
+        self.context_norm = nn.LayerNorm(d)
+        self.anchor_head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.SiLU(), nn.Linear(d, 1))
+
+    def _attend(self, layer, q, memory, mask=None):
+        return attention_forward(layer, q, memory, memory, fp32=self.open_vocab_config.fp32_attention,
+                                 key_padding_mask=None if mask is None else ~mask)[0]
+
+    def _encode_queries(self, spectra, wavelengths):
+        embed = self.spectrum_embedding
+        points = spectra.size(-1)
+        padded = max(points, embed.patch_size)
+        padding = padded - points + (-(padded - embed.patch_size)) % embed.patch_stride
+        coords = self.query_coordinates(wavelengths).transpose(1, 2)
+        if padding:
+            spectra = F.pad(spectra, (0, padding), mode="replicate")
+            coords = F.pad(coords, (0, padding), mode="replicate")
+        tokens = embed.projection(spectra).transpose(1, 2).contiguous()
+        tokens = embed.output_norm(tokens + embed.mlp(embed.pre_norm(tokens)))
+        tokens = tokens + self.query_projection(coords).transpose(1, 2)
+        for block in self.spectrum_blocks:
+            tokens = block(tokens)
+        tokens = self.spectrum_output_norm(tokens)
+        return torch.cat((tokens, self.global_spectrum_condition(tokens.mean(1))[:, None]), dim=1)
+
+    def conditions(self, b):
+        bsz, goals, channels, points = b["query"].shape
+        bank = self.encode_materials(b["wavelengths"], b["nk"], b["material_valid"])
+
+        def select(ids):
+            return bank.gather(1, ids.unsqueeze(-1).expand(-1, -1, self.d_model))
+
+        layers = select(b["layer_indices"])
+        info = b["layer_info"]
+        order = torch.arange(info.size(1), device=info.device).expand(info.size(0), -1)
+        gap_total = b["gap_valid"].sum(1, keepdim=True)
+        layer_features = torch.cat((torch.log1p(info[..., :3]) / 10, info[..., 3:5],
+                                    (info[..., 5] / gap_total)[..., None],
+                                    (order / b["layer_valid"].sum(1, keepdim=True).clamp_min(1))[..., None]), -1)
+        layers = layers + self.layer_meta(layer_features)
+        members = b["goal_members"].to(layers.dtype)
+        named = members @ layers / members.sum(2, keepdim=True).clamp_min(1)
+        wl = b["wavelengths"][:, None].expand(-1, goals, -1).reshape(bsz * goals, points)
+        optical = self._encode_queries(b["query"].reshape(bsz * goals, channels, points), wl)
+        optical = optical.reshape(bsz, goals, -1, self.d_model)
+        optical = optical + (named + self.goal_meta(b["goal_info"]))[:, :, None]
+        materials = select(b["candidate_indices"])
+        candidate_weights = b["candidate_valid"][..., None]
+        pooled = (materials * candidate_weights).sum(1) / candidate_weights.sum(1).clamp_min(1)
+        media = self.media_meta(select(b["media"]).flatten(1))
+        ngaps = b["gap_valid"].size(1)
+        position = torch.arange(ngaps, device=bank.device)[None, :].expand(bsz, -1)
+        budget = b["budget"].float() / self.depth_bins
+        layout = self.layout_meta(torch.stack((budget[:, None].expand_as(position),
+            position / (gap_total - 1).clamp_min(1), b["gap_open"].float(), gap_total.expand_as(position).float().log()), -1))
+        gap = layout + self.candidate_context(pooled)[:, None]
+        memory = torch.cat((media[:, None], layers, layout, optical.flatten(1, 2)), dim=1)
+        valid = torch.cat((torch.ones_like(b["budget"][:, None], dtype=torch.bool), b["layer_valid"], b["gap_valid"],
+                           b["goal_valid"][:, :, None].expand(-1, -1, optical.size(2)).flatten(1)), dim=1)
+        queries = torch.cat((self.context_pool.expand(bsz, -1, -1), gap, layers), dim=1)
+        context = self.context_norm(queries + self._attend(self.context_attention, queries, memory, valid))
+        count = self.context_pool.size(0)
+        summary, gap, layers = context[:, :count], context[:, count:count + ngaps], context[:, count + ngaps:]
+        gap = gap + self._attend(self.layer_condition, gap, memory, valid)
+        shared = summary.mean(1)
+        length_logits = self.length_head(torch.cat((gap, shared[:, None].expand_as(gap),
+                                                   pooled[:, None].expand_as(gap)), -1))
+        supported = torch.arange(self.depth_bins + 1, device=bank.device) <= b["budget"][:, None]
+        length_logits = length_logits.masked_fill(~supported[:, None], torch.finfo(length_logits.dtype).min)
+        return (summary, shared, gap, materials, b["candidate_valid"], length_logits,
+                self.anchor_head(layers).squeeze(-1).sigmoid())
+
+    def denoise(self, fields, capacity, hints, t, conditions):
+        summary, shared, gap, materials, candidate_valid, _, _ = conditions
+        bsz, ngaps, width = fields.shape
+        flat = bsz * ngaps
+        psize = self.depth_patch_size
+        n_patches = width // psize
+        valid = active_bins(capacity.flatten(), width)
+        mask = valid.reshape(flat, n_patches, psize).any(-1)
+        patch_mask = mask.reshape(bsz, -1)
+        depth = self._material_state(fields.reshape(flat, width), materials.repeat_interleave(ngaps, dim=0))
+        depth = self.depth_patch_input(depth.masked_fill(~valid[..., None], 0).reshape(flat, n_patches, -1))
+        length = self.length_condition(hints[..., None].float() / self.depth_bins)
+        geom = self.gap_meta(torch.stack((hints / self.depth_bins, capacity / self.depth_bins,
+                                         (capacity - hints) / self.depth_bins), -1))
+        time = self.time_embedding(t)
+        depth = depth + self.positional_encoding(depth).to(depth.dtype)
+        depth = depth + (gap + geom + length + time[:, None]).reshape(flat, 1, -1).to(depth.dtype)
+
+        # Pack only allocated patches for global attention; local convolutions never cross gap boundaries.
+        # A global token keeps rows with no open capacity finite, including in an all-empty batch.
+        count = int(patch_mask.sum(1).max().item())
+        order = (~patch_mask).to(torch.int8).argsort(dim=1, stable=True)[:, :count]
+        kept = patch_mask.gather(1, order)
+        index = order[..., None].expand(-1, -1, self.d_model)
+        pad = F.pad(~kept, (1, 0), value=False)
+
+        def pack(x):
+            return x.reshape(bsz, -1, self.d_model).gather(1, index).masked_fill(~kept[..., None], 0)
+
+        def unpack(x):
+            out = x.new_zeros(bsz, ngaps * n_patches, self.d_model)
+            return out.scatter(1, index, x.masked_fill(~kept[..., None], 0)).reshape(flat, n_patches, self.d_model)
+
+        tokens = torch.cat((shared[:, None].to(depth.dtype), pack(depth)), dim=1)
+        time_conv = self.conv_time_condition((time[:, None] + length).reshape(flat, -1)).to(depth.dtype)
+        spectrum_conv = self.conv_spectrum_condition(gap.reshape(flat, -1)).to(depth.dtype)
+        for block, conv, norm, attention, gate in zip(self.blocks, self.conv_blocks, self.candidate_attn_norms,
+                                                      self.candidate_attn, self.candidate_attn_gates, strict=True):
+            tokens = block(tokens, summary.to(tokens.dtype), time.to(tokens.dtype), depth_padding_mask=pad)
+            tokens = tokens + gate.tanh() * self._attend(attention, norm(tokens), materials, candidate_valid)
+            local = conv(unpack(tokens[:, 1:]), time_conv, spectrum_conv, mask)
+            tokens = torch.cat((tokens[:, :1], pack(local)), dim=1)
+        depth = self.depth_patch_output(unpack(tokens[:, 1:])).reshape(flat, width, self.d_model)
+        local = self.depth_patch_refine_norm(depth).masked_fill(~valid[..., None], 0)
+        local = self.depth_patch_refine(local.transpose(1, 2).contiguous()).transpose(1, 2)
+        query = self.pointer_query(self.final_depth_norm(depth + self.depth_patch_refine_scale.to(local.dtype) * local))
+        query = query.reshape(bsz, ngaps * width, self.d_model)
+        return self._endpoint_logits(query, materials, candidate_valid).reshape(bsz, ngaps, width, self.num_materials)
+
+    def _partition(self, b, width, generator=None):
+        return self._sample_block_source(b["candidate_valid"].repeat_interleave(b["gap_open"].size(1), dim=0),
+                                         depth_bins=width, generator=generator)[1:]
+
+    def _decisions(self, partition, block_count, probabilities, generator=None):
+        draws = torch.rand((partition.size(0), block_count), device=partition.device, generator=generator)
+        return (draws < probabilities.reshape(-1, 1)).gather(1, partition)
+
+    def _width(self, capacity):
+        return max(1, math.ceil(capacity.max().item() / self.depth_patch_size)) * self.depth_patch_size
+
+    def training_loss(self, b, *, generator=None, length_weight=.1, anchor_weight=.1):
+        reference = b["lengths"]
+        if self.hint_jitter_bins:
+            jitter = torch.randint(-self.hint_jitter_bins, self.hint_jitter_bins + 1, reference.shape,
+                                   device=reference.device, generator=generator)
+            hints = (reference + jitter).clamp_min(0).minimum(b["budget"][:, None]) * b["gap_open"]
+        else:
+            hints = reference
+        capacity = budgeted_capacity(reference, b["gap_open"], b["budget"], self.slack_bins)
+        width = self._width(capacity)
+        labels = F.pad(b["fields"], (0, width - b["fields"].size(-1)), value=self.void_id)
+        t = torch.rand(reference.size(0), device=reference.device, generator=generator)
+        partition, blocks = self._partition(b, width, generator)
+        valid = active_bins(capacity.flatten(), width).reshape_as(labels)
+        corrupt = self._decisions(partition, blocks, self.noise_probability(t).repeat_interleave(reference.size(1)), generator)
+        x = labels.masked_fill(corrupt.reshape_as(valid) & valid, self.mask_id)
+        condition = self.conditions(b)
+        logits = self.denoise(x, capacity, hints, t, condition)
+        token_error = F.cross_entropy(logits.flatten(0, 2).float(), labels.flatten(), reduction="none").reshape_as(labels)
+        material = (token_error * valid).sum() / valid.sum().clamp_min(1)
+        length_error = F.cross_entropy(condition[-2].flatten(0, 1).float(), reference.flatten(), reduction="none")
+        length = (length_error * b["gap_open"].flatten()).sum() / b["gap_open"].sum().clamp_min(1)
+        bounded = b["layer_valid"] & (b["layer_info"][..., 2] > b["layer_info"][..., 1])
+        anchor = ((condition[-1] - b["anchor_fraction"]).abs() * bounded).sum() / bounded.sum().clamp_min(1)
+        return {"loss": material + length_weight * length + anchor_weight * anchor,
+                "material_loss": material, "length_loss": length, "anchor_loss": anchor}
+
+    @torch.no_grad()
+    def sample(self, b, *, steps=16, temperature=1., generator=None):
+        if steps < 1 or not math.isfinite(temperature) or temperature <= 0:
+            raise ValueError("Sampling requires positive steps and temperature.")
+        c = self.conditions(b)
+        lengths, anchor_fraction = c[-2:]
+        remaining = b["budget"].clone()
+        bins = torch.arange(lengths.size(-1), device=remaining.device)
+        hints = []
+        for j in range(lengths.size(1)):
+            logits = lengths[:, j].float() / temperature
+            probs = logits.masked_fill(bins > remaining[:, None], -torch.inf).softmax(-1)
+            draw = torch.multinomial(probs, 1, generator=generator).squeeze(1)
+            draw = draw * b["gap_open"][:, j]
+            remaining -= draw
+            hints.append(draw)
+        hints = torch.stack(hints, dim=1)
+        capacity = budgeted_capacity(hints, b["gap_open"], b["budget"], self.slack_bins)
+        width = self._width(capacity)
+        shape = (*capacity.shape, width)
+        valid = active_bins(capacity.flatten(), width).reshape(shape)
+        flat_capacity = capacity.flatten()
+        x = torch.full(shape, self.void_id, device=capacity.device, dtype=torch.long)
+        if bool(valid.any()):
+            x.masked_fill_(valid, self.mask_id)
+            partition, blocks = self._partition(b, width, generator)
+            for step in range(steps):
+                t = torch.full((shape[0],), 1 - step / steps, device=x.device)
+                final = step == steps - 1
+                logits = self.denoise(x, capacity, hints, t, c).reshape(-1, width, self.num_materials)
+                endpoint = self._sample_endpoint(logits, flat_capacity, final=final, temperature=temperature,
+                                                 top_k=0, deterministic=False, generator=generator).reshape(shape)
+                if final:
+                    x = torch.where(valid, endpoint, self.void_id)
+                else:
+                    probability = torch.full_like(flat_capacity, dfm_step_flip_probability(step, steps), dtype=torch.float)
+                    jumps = self._decisions(partition, blocks, probability, generator).reshape(shape)
+                    x = torch.where(valid & jumps, endpoint, x)
+        return dict(fields=x.masked_fill(x == self.void_id, -1), hints=hints, capacity=capacity,
+                    anchor_nm=b["layer_info"][..., 1] + anchor_fraction * (b["layer_info"][..., 2] - b["layer_info"][..., 1]))
