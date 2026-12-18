@@ -155,3 +155,42 @@ srun -p gpu --constraint=H200 --nodes=1 --ntasks=1 --gres=gpu:1 \
 ```
 
 The runner checks that the two forks have the same source, config apart from arm, and training exposure. Both use 16 steps, temperature 0.5, MC8, and the same capacity rule: four predicted allocations and four exploratory capacities matching the earlier capacity-only diagnostic. The soft hints always come from the checkpoint being evaluated. The physics arm uses eight template starts. All arms get the same refiner and 32-call ceiling, and actual calls are recorded. The report includes gate passes, target-band MAE, signed band margins, calls and time to first pass, and winning layer count and editable thickness. Re-run the same command to finish missing cases. Use a new `--out` for a new checkpoint pair.
+
+## Anchored 03 engineering data
+
+`configs/anchored_depth_field_03.yaml` selects a new CPU data distribution. This does not change the DFM architecture, earlier manifests or inference. Use a new data directory. Each 20-example block independently shuffles these quotas:
+
+| Share | Training problem |
+|---|---|
+| 35% | Generic full/window/mixed reconstruction using the existing synthetic generator with a new seed. |
+| 25% | Partial R or T window with band constraints, including free stacks and bounded anchors. |
+| 20% | Protected assemblies with a band requirement the bare assembly fails. |
+| 10% | Change an editable starting draft; the actual draft must fail the requested band improvement. |
+| 10% | Reduce R or increase T while retaining at least the bare named absorber's band absorption. |
+
+Engineering rows use 64 wavelengths (410-1000 nm), 3-9 candidate materials, editable budgets from 300 to 2000 nm, discrete 5 nm layers at least 20 nm thick, and randomized gaps, views and polarization. The budget excludes protected layers, including incoherent glass. The planner snapshots interpolated CSV curves for MgF2, SiO2, Al2O3, HfO2, TiO2, AlN, MgO, Ta2O5, ZnS, ITO and Si from the materials folder. Active films can also have synthetic dispersive curves. It does not read the 48-brief suite or measured 10 nm device. Train/validation partitions use reversal-canonical material orders; individual materials are shared. Goals are derived from feasible witnesses with exact TMM, not globally optimized designs or measurements of electrical performance.
+
+From the repository root on the HPC, first plan, then submit. The plan is reproducible and refused if it differs from one already in the directory.
+
+```bash
+base="${OPTOLLAMA_DATA_PATH:-$PWD/data}"
+dataset="$base/anchored_design_1m_v3"
+bash jobscripts/submit_anchored_design_03.sh "$dataset"
+bash jobscripts/submit_anchored_design_03.sh "$dataset" --submit
+```
+
+Default: 1M train, 10,240 validation, 2,500 rows per task, array 0-404 with at most 32 concurrent four-CPU tasks on `big`, followed by an after-success CPU finalizer. No GPU is requested. Set `CPU_PARTITION`, `MAX_PARALLEL`, `ROWS_PER_TASK`, `TRAIN_ROWS`, `VAL_ROWS`, or `OPTOLLAMA_PYTHON` as needed. For a smaller trial use a separate directory:
+
+```bash
+TRAIN_ROWS=2500 VAL_ROWS=100 bash jobscripts/submit_anchored_design_03.sh "$base/anchored_design_v3_trial" --submit
+```
+
+Inspect `logs/log-anchor03-cpu_<job>_<task>.err` and `sacct -j <job>`. Once all array tasks have stopped, repeat the same submission to reuse completed parts. Alternatively, retry individual IDs and run the finalizer after they finish:
+
+```bash
+sbatch --array=7,19 jobscripts/prepare_anchored_design_shards.sh "$dataset"
+# After successful retries:
+sbatch jobscripts/prepare_anchored_design_shards.sh "$dataset" --finalize
+```
+
+The finalizer checks task metadata, family splits and row counts. Inspect `manifest.json` for `task_counts` by split. Each part includes `design_task` (0-4 in table order) and `family_id`. Load with the 03 config and standard anchored shard reader. Training is a separate step.
