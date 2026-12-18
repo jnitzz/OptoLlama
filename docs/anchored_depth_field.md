@@ -59,3 +59,99 @@ sbatch jobscripts/train_anchored_depth_field_full_01.sh "$dataset" "$run" --resu
 ```
 
 The runner is single-device; allocating more GPUs alone does not speed it up. Training ten epochs can span multiple allocations. The full H200 runtime and peak memory are not measured.
+
+## Paired development comparison (no retraining)
+
+```bash
+python -m scripts.benchmark_anchored_development prepare --out data/anchored_development_v1
+python -m scripts.benchmark_anchored_development run --out data/anchored_development_v1 --device cuda --workers 4
+```
+
+The immutable manifest contains 48 constructed briefs (eight devices with three briefs each in both semitransparent and protected-filter families). It freezes sampled material curves, two views, locked layers, process limits and optical gates. A separate physics-only construction supplies a feasible witness per brief. The 10 nm measured device is not included. Witness-derived gates and sampled wavelengths make this a development test, not a population-wide or manufacturing claim.
+
+Each arm proposes eight starts. Physics uses quarter-wave and stratified stack templates, not a commercial needle optimizer. Anchored uses 16 steps at temperature 0.5; its oracle arm replaces only the per-gap depth hints with the witness's occupied bin counts. No witness materials or arrangement are passed to the denoiser. The normal depth slack and VOID decisions remain enabled, so oracle hints are not imposed final thicknesses or an upper bound on performance.
+
+Every arm applies the same deterministic thin-layer cleanup and bounded continuous thickness search on the two best distinct material orders. The 32-call ceiling includes bare, unique screened starts, refinement, and a fresh exact-TMM verification. Charge one call per full nominal grid and all views. Duplicate designs cost no extra optics calls. An arm may spend fewer calls when it has no refinable design. No thickness update may cross an anchor, change its geometry, exceed the total budget, or leave an undersized film. All gates must pass; a lower mean error alone does not constitute a pass. Per-arm timings include proposal generation but are exploratory under parallel execution. No external solver comparison or deposition-tolerance simulation is performed here.
+
+The protocol records the checkpoint hash, step, settings and suite identity. Cases are saved atomically and an identical command continues missing cases. Compare `summary.json` for paired success counts and `results/*.json` for actual calls, raw/cleaned layer counts, oracle hint versus sampled capacity, gates, and final stacks.
+
+To compare a nonzero-hint policy on that same frozen run:
+
+```bash
+python -m scripts.benchmark_anchored_nonzero --baseline data/anchored_development_v1 --out data/anchored_development_v1_nonzero
+```
+
+Use the exact original checkpoint. The follow-up generates eight fresh stacks in one MC8 batch: four use the first four recorded predicted hints, two allocate 30% of the budget to one open gap each, and two split 35% and 60% of the budget across both open gaps. This policy does not use a witness's depths or materials. The final occupied depth still comes from normal VOID decoding. The report compares against the saved original arms, using the same physical constraints, refiner, and 32-call ceiling. The first four hints are preserved, not the original four sampled stacks or every random draw after allocation changes.
+
+To separate the effect of hint conditioning from the effect of allocating more space, replay the two missing combinations:
+
+```bash
+python -m scripts.benchmark_anchored_depth_ablation --out data/anchored_development_v1_depth_ablation
+```
+
+This reads the original and nonzero-policy results and reuses their exact per-candidate allocations. Hint-only changes the hint while retaining the original capacity; capacity-only does the reverse. Hint-only can put a larger hint into a smaller allocation. These cases are counted rather than clamped, since clamping would change the tested hint. Treat such pairs as an out-of-distribution diagnostic, not as a deployment policy.
+
+## Anchored 02 and matched control
+
+Both forks load weights only from the same frozen Anchored 01 checkpoint. They use a fresh AdamW optimizer at `3e-5`, the same finalized 1M train / 10,240 validation shards and row order, BF16 with FP32 attention, and the same losses, Patch4 model, and flow schedule. `control` uses Anchored 01's training allocation; `anchored-02` enables `allocation_training`. Checkpoints store source step and SHA-256, data manifest, exposure, and RNG states. Validation uses the same legacy allocation for both arms; epoch reports also include occupied-material and trailing-VOID accuracy, with bin counts.
+
+Anchored 02 samples capacities per example: 25% legacy slack, 50% uneven random slack (up to twice the legacy allowance per open gap in total), and 25% broad slack (30-80% of the remaining budget split unevenly). Capacities always cover the clean editable field and cannot exceed its budget; closed gaps stay at zero. Independently, each open gap receives a mild hint, a larger over/underestimate (10-40% of budget), or an explicit missing hint with probabilities 50/25/25. Missing is not the same as zero. Active bins beyond the reference are trained as VOID, not filled to the hint or capacity. Anchors are never part of this allocation.
+
+### HPC training and resume
+
+Use the existing one-H200 launcher; pass the new config explicitly. Both jobs must read the same pinned source. The commands below reject a checkpoint from any step other than 476,000. If the correct snapshot is archived elsewhere, set `src` to that file. Do not silently substitute a rolling checkpoint.
+
+To pin the exact local diagnostic checkpoint on the HPC, run the following from the repository root. This checks the linked bytes, so it remains safe if Anchored 01 replaces `progress.pt` at the same time. If the check fails, upload the known step-476,000 file separately and point `candidate` to that upload on the same filesystem as `anchor`.
+
+```bash
+base="${OPTOLLAMA_DATA_PATH:-$PWD/data}"
+anchor="$base/output_ANCHORED_DEPTH_FIELD_FULL_01"
+candidate="$anchor/progress.pt"
+src="$anchor/step-476000.pt"
+sha=b82be49dfc3b7316853b2c46928e002618c40a10aa1a073b03cbb53c24821dd7
+(
+  set -e
+  if [ ! -e "$src" ]; then
+    temp=$(mktemp -d "$anchor/.pin.XXXXXX")
+    trap 'rm -f -- "$temp/source.pt"; rmdir -- "$temp"' EXIT
+    ln -- "$candidate" "$temp/source.pt"
+    printf '%s  %s\n' "$sha" "$temp/source.pt" | sha256sum -c -
+    ln -- "$temp/source.pt" "$src"
+  fi
+  printf '%s  %s\n' "$sha" "$src" | sha256sum -c -
+)
+```
+
+```bash
+cd /scratch/htc/jschaibl/repos/OptoLlama
+mkdir -p logs
+base="${OPTOLLAMA_DATA_PATH:-$PWD/data}"
+dataset="$base/anchored_design_1m_v1"
+src="$base/output_ANCHORED_DEPTH_FIELD_FULL_01/step-476000.pt"
+cfg=configs/anchored_depth_field_02.yaml
+job=jobscripts/train_anchored_depth_field_full_01.sh
+
+test -s "$dataset/manifest.json" && test -s "$src" &&
+for arm in control anchored-02; do
+  run="$base/output_ANCHORED_DEPTH_FIELD_02/$arm"
+  sbatch --job-name="anchor-$arm" "$job" "$dataset" "$run" \
+    --config "$cfg" --fork-arm "$arm" --init-weights "$src" --expect-source-step 476000 --epochs 1
+done
+```
+
+For a memory check first, use a separate output directory for each arm and append `--max-steps 2 --save-every 1`. For a timed-out run, keep the same output directory and replace `--init-weights "$src" --expect-source-step 476000` with `--resume "$run/progress.pt"`. Keep `--epochs 1` to finish that epoch, or use `--epochs 3` on both forks to continue to three total. Run the benchmark on equal-exposure checkpoints; benchmark before continuing or pin both files first.
+
+### Frozen 48-brief benchmark
+
+Sync the exact `suite.json` from `data/anchored_development_v1` to `$base/anchored_development_v1/` on the HPC. Do not regenerate it. Prior benchmark result files are not needed. Keep the two completed snapshots available while the benchmark runs.
+
+```bash
+run="$base/output_ANCHORED_DEPTH_FIELD_02"
+srun -p gpu --constraint=H200 --nodes=1 --ntasks=1 --gres=gpu:1 \
+  --mem=32G --cpus-per-task=6 --cpu-bind=none \
+  "$HOME/.venv/optollama/bin/python" -u -m scripts.benchmark_anchored_forks \
+  --suite-dir "$base/anchored_development_v1" --control "$run/control/progress.pt" \
+  --anchored-02 "$run/anchored-02/progress.pt" --out "$run/benchmark-e01" --device cuda --workers 4
+```
+
+The runner checks that the two forks have the same source, config apart from arm, and training exposure. Both use 16 steps, temperature 0.5, MC8, and the same capacity rule: four predicted allocations and four exploratory capacities matching the earlier capacity-only diagnostic. The soft hints always come from the checkpoint being evaluated. The physics arm uses eight template starts. All arms get the same refiner and 32-call ceiling, and actual calls are recorded. The report includes gate passes, target-band MAE, signed band margins, calls and time to first pass, and winning layer count and editable thickness. Re-run the same command to finish missing cases. Use a new `--out` for a new checkpoint pair.

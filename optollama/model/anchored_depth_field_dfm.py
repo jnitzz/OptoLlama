@@ -22,12 +22,47 @@ def budgeted_capacity(required, opened, budget, slack):
     return required + torch.where(opened, extra, 0)
 
 
+def training_allocations(reference, opened, budget, slack, jitter, settings, generator):
+    """Draw hints independently of a feasible capacity around the clean field."""
+    def rand(*shape):
+        return torch.rand(shape, device=reference.device, generator=generator)
+
+    rows, gaps = reference.shape
+    nominal, moderate, _ = settings["capacity_mix"]
+    mild, wide, _ = settings["hint_mix"]
+    spare = budget - reference.sum(1)
+    count = opened.sum(1)
+    mode, fraction = rand(rows), rand(rows)
+    broad = mode >= nominal + moderate
+    moderate_limit = spare.minimum(2 * slack * count)
+    extra = torch.where(broad, ((.30 + .50 * fraction) * spare).round(),
+                        (fraction * moderate_limit).round()).long() * (count > 0)
+    weights = rand(rows, gaps).clamp_min(1e-6)
+    weights = torch.where(broad[:, None], weights.pow(4), weights) * opened
+    share = weights / weights.sum(1, keepdim=True).clamp_min(1e-12) * extra[:, None]
+    allocation = share.floor().long()
+    remainder = (share - allocation).masked_fill(~opened, -1)
+    rank = remainder.argsort(1, descending=True).argsort(1)
+    allocation += (rank < (extra - allocation.sum(1))[:, None]) & opened
+    capacity = torch.where((mode < nominal)[:, None], budgeted_capacity(reference, opened, budget, slack),
+                           reference + allocation)
+
+    hint_mode = rand(rows, gaps)
+    delta = (rand(rows, gaps) * (2 * jitter + 1)).floor().long() - jitter
+    mild_hint = (reference + delta).clamp_min(0)
+    shift = ((.10 + .30 * rand(rows, gaps)) * budget[:, None]).round().long().clamp_min(1)
+    wide_hint = (reference + torch.where(rand(rows, gaps) < .5, -shift, shift)).clamp_min(0)
+    # -1 is a missing soft hint, distinct from a positive instruction or a zero hint.
+    hints = torch.where(hint_mode < mild, mild_hint, torch.where(hint_mode < mild + wide, wide_hint, -1))
+    return hints.minimum(budget[:, None]).masked_fill(~opened, 0), capacity
+
+
 class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
     """Reuse Run 09's Patch4 backbone, endpoint pointer and VOID prefix decoder."""
 
     process = "anchored_depth_field_dfm"
 
-    def __init__(self, config, flow, revision, context_tokens=12):
+    def __init__(self, config, flow, revision, context_tokens=12, allocation_training=None):
         super().__init__(config, flow, {"REVISION": revision})
         d = self.d_model
         if config.spectrum_shape[0] != 2 or context_tokens <= 0:
@@ -39,6 +74,12 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         self.media_meta = nn.Linear(2 * d, d)
         self.layout_meta = nn.Linear(4, d)
         self.gap_meta = nn.Linear(3, d)
+        self.allocation_training = allocation_training
+        if allocation_training is not None:
+            for name in ("capacity_mix", "hint_mix"):
+                mix = allocation_training[name]
+                if len(mix) != 3 or any(not math.isfinite(x) or x < 0 for x in mix) or not math.isclose(sum(mix), 1.):
+                    raise ValueError(f"{name} must contain three probabilities summing to one.")
         self.layer_condition = nn.MultiheadAttention(d, config.n_heads, batch_first=True)
         self.context_pool = nn.Parameter(torch.randn(context_tokens, d) * .02)
         self.context_attention = nn.MultiheadAttention(d, config.n_heads, batch_first=True)
@@ -124,9 +165,10 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         patch_mask = mask.reshape(bsz, -1)
         depth = self._material_state(fields.reshape(flat, width), materials.repeat_interleave(ngaps, dim=0))
         depth = self.depth_patch_input(depth.masked_fill(~valid[..., None], 0).reshape(flat, n_patches, -1))
-        length = self.length_condition(hints[..., None].float() / self.depth_bins)
-        geom = self.gap_meta(torch.stack((hints / self.depth_bins, capacity / self.depth_bins,
-                                         (capacity - hints) / self.depth_bins), -1))
+        hint_feature = (hints / self.depth_bins).masked_fill(hints < 0, -1.)
+        length = self.length_condition(hint_feature[..., None])
+        geom = self.gap_meta(torch.stack((hint_feature, capacity / self.depth_bins,
+                                         (capacity - hints.clamp_min(0)) / self.depth_bins), -1))
         time = self.time_embedding(t)
         depth = depth + self.positional_encoding(depth).to(depth.dtype)
         depth = depth + (gap + geom + length + time[:, None]).reshape(flat, 1, -1).to(depth.dtype)
@@ -173,15 +215,20 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
     def _width(self, capacity):
         return max(1, math.ceil(capacity.max().item() / self.depth_patch_size)) * self.depth_patch_size
 
-    def training_loss(self, b, *, generator=None, length_weight=.1, anchor_weight=.1):
+    def training_loss(self, b, *, generator=None, allocation_generator=None, length_weight=.1, anchor_weight=.1,
+                      diagnostics=False):
         reference = b["lengths"]
-        if self.hint_jitter_bins:
+        if self.training and self.allocation_training is not None:
+            hints, capacity = training_allocations(reference, b["gap_open"], b["budget"], self.slack_bins,
+                                                   self.hint_jitter_bins, self.allocation_training, allocation_generator)
+        elif self.hint_jitter_bins:
             jitter = torch.randint(-self.hint_jitter_bins, self.hint_jitter_bins + 1, reference.shape,
                                    device=reference.device, generator=generator)
             hints = (reference + jitter).clamp_min(0).minimum(b["budget"][:, None]) * b["gap_open"]
         else:
             hints = reference
-        capacity = budgeted_capacity(reference, b["gap_open"], b["budget"], self.slack_bins)
+        if not (self.training and self.allocation_training is not None):
+            capacity = budgeted_capacity(reference, b["gap_open"], b["budget"], self.slack_bins)
         width = self._width(capacity)
         labels = F.pad(b["fields"], (0, width - b["fields"].size(-1)), value=self.void_id)
         t = torch.rand(reference.size(0), device=reference.device, generator=generator)
@@ -197,11 +244,20 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         length = (length_error * b["gap_open"].flatten()).sum() / b["gap_open"].sum().clamp_min(1)
         bounded = b["layer_valid"] & (b["layer_info"][..., 2] > b["layer_info"][..., 1])
         anchor = ((condition[-1] - b["anchor_fraction"]).abs() * bounded).sum() / bounded.sum().clamp_min(1)
-        return {"loss": material + length_weight * length + anchor_weight * anchor,
-                "material_loss": material, "length_loss": length, "anchor_loss": anchor}
+        losses = {"loss": material + length_weight * length + anchor_weight * anchor,
+                  "material_loss": material, "length_loss": length, "anchor_loss": anchor}
+        if diagnostics:
+            with torch.no_grad():
+                correct = logits.argmax(-1) == labels
+                occupied = valid & (labels != self.void_id)
+                void = valid & ~occupied
+                losses.update(occupied_correct=(correct & occupied).sum(), occupied_bins=occupied.sum(),
+                              void_correct=(correct & void).sum(), void_bins=void.sum())
+        return losses
 
     @torch.no_grad()
-    def sample(self, b, *, steps=16, temperature=1., generator=None):
+    def sample(self, b, *, steps=16, temperature=1., generator=None, depth_hints=None, fixed_capacity=None,
+               capacity_policy=None):
         if steps < 1 or not math.isfinite(temperature) or temperature <= 0:
             raise ValueError("Sampling requires positive steps and temperature.")
         c = self.conditions(b)
@@ -217,7 +273,23 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
             remaining -= draw
             hints.append(draw)
         hints = torch.stack(hints, dim=1)
-        capacity = budgeted_capacity(hints, b["gap_open"], b["budget"], self.slack_bins)
+
+        def checked_allocation(values, label):
+            if (values.shape != hints.shape or values.dtype != torch.long or values.device != hints.device
+                    or bool((values < 0).any()) or bool((values[~b["gap_open"]] != 0).any())
+                    or bool((values.sum(1) > b["budget"]).any())):
+                raise ValueError(f"{label} must be valid integer allocations over the open gaps.")
+            return values
+
+        if depth_hints is not None:
+            hints = checked_allocation(depth_hints, "Fixed depth hints")
+        if capacity_policy is not None:
+            if fixed_capacity is not None:
+                raise ValueError("Choose a capacity policy or fixed capacity, not both.")
+            fixed_capacity = capacity_policy(hints)
+        # A diagnostic can decouple the conditioning hint from the physical capacity.
+        capacity = (budgeted_capacity(hints, b["gap_open"], b["budget"], self.slack_bins)
+                    if fixed_capacity is None else checked_allocation(fixed_capacity, "Fixed capacity"))
         width = self._width(capacity)
         shape = (*capacity.shape, width)
         valid = active_bins(capacity.flatten(), width).reshape(shape)

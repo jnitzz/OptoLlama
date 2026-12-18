@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from collections import defaultdict
 from dataclasses import asdict, replace
 from functools import lru_cache
@@ -23,13 +24,17 @@ from optollama.model.open_vocab_depth_field import OpenVocabularyDepthFieldConfi
 from optollama.model.open_vocab_depth_field_dfm import DiscreteFlowConfig
 
 FORMAT = "anchored-depth-field-dfm-v1"
+FORK_ARMS = ("control", "anchored-02")
+BIN_METRICS = ("occupied_correct", "occupied_bins", "void_correct", "void_bins")
 
 
 def build(conf):
     model = OpenVocabularyDepthFieldConfig.from_dict(conf["model"])
     if model.depth_bins < 8 or model.depth_bins > 2000:
         raise ValueError("Set model.depth_bins between 8 and 2000 for the 5 nm editable grid.")
-    return AnchoredDepthFieldDFM(model, DiscreteFlowConfig.from_dict(conf["flow"]), conf["revision"], conf.get("context_tokens", 12))
+    settings = conf["allocation_training"] if conf.get("fork_arm") == "anchored-02" else None
+    return AnchoredDepthFieldDFM(model, DiscreteFlowConfig.from_dict(conf["flow"]), conf["revision"],
+                                conf.get("context_tokens", 12), settings)
 
 
 def pilot(conf, split, index):
@@ -45,6 +50,17 @@ def read_checkpoint(path):
     return state
 
 
+def checkpoint_identity(path):
+    before = path.stat()
+    with path.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    state = read_checkpoint(path)
+    after = path.stat()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ValueError(f"Checkpoint changed during load: {path}")
+    return state, digest
+
+
 def save_checkpoint(path, payload):
     temp = path.with_suffix(".tmp")
     torch.save(payload, temp)
@@ -53,6 +69,14 @@ def save_checkpoint(path, payload):
 
 def train(args):
     conf = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    arm = getattr(args, "fork_arm", None)
+    source = getattr(args, "init_weights", None)
+    expect_step = getattr(args, "expect_source_step", None)
+    if "allocation_training" in conf or arm or source or expect_step is not None:
+        if (arm not in FORK_ARMS or "allocation_training" not in conf or bool(source) == bool(args.resume)
+                or (expect_step is not None and not source)):
+            raise ValueError("Forks require an allocation config, --fork-arm, and exactly one of --init-weights or --resume.")
+        conf["fork_arm"] = arm
     p = conf["pilot"]
     if min(p["train_examples"], p["val_examples"], args.batch_size, args.epochs, args.save_every) < 1:
         raise ValueError("Examples, batch size, epochs, and checkpoint interval must be positive.")
@@ -81,8 +105,21 @@ def train(args):
     model = build(conf).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=p["learning_rate"])
     gen = torch.Generator(device=args.device).manual_seed(p["seed"] + 41)
+    allocation_gen = torch.Generator(device=args.device).manual_seed(p["seed"] + 59) if arm == "anchored-02" else None
     step, epoch, batch_index, history = 0, 0, 0, []
+    lineage, samples_seen = None, 0
+    train_bins = dict.fromkeys(BIN_METRICS, 0)
     totals = {"loss": 0., "material_loss": 0., "length_loss": 0., "anchor_loss": 0.}
+    if source:
+        state, digest = checkpoint_identity(source)
+        if expect_step is not None and state["step"] != expect_step:
+            raise ValueError(f"Expected source step {expect_step}; found {state['step']}.")
+        if any(state["config"].get(k) != conf.get(k) for k in ("model", "flow", "revision", "context_tokens")):
+            raise ValueError("The source must use the same anchored architecture, flow, and legacy allocation settings.")
+        model.load_state_dict(state["model"])
+        lineage = dict(step=state["step"], sha256=digest)
+        print(f"Fresh optimizer for {arm}; initialized from step {state['step']:,}, sha256={digest}", flush=True)
+        del state
     if args.resume:
         state = read_checkpoint(args.resume)
         if (state["config"] != conf or state["batch_size"] != args.batch_size or state["device_type"] != device_type
@@ -96,11 +133,18 @@ def train(args):
             torch.cuda.set_rng_state(state["cuda_rng"], args.device)
         step, epoch, batch_index = state["step"], state["epoch"], state["batch_index"]
         history, totals = state["history"], state["totals"]
+        lineage, samples_seen = state.get("lineage"), state.get("samples_seen", 0)
+        train_bins = state.get("train_bins", train_bins)
+        if allocation_gen is not None:
+            allocation_gen.set_state(state["allocation_generator"])
+        del state
 
     def save():
         save_checkpoint(output, dict(format=FORMAT, config=conf, model=model.state_dict(), optimizer=optimizer.state_dict(),
                         step=step, epoch=epoch, batch_index=batch_index, history=history, totals=totals, batch_size=args.batch_size,
                         dataset_id=dataset_id, device_type=device_type, generator=gen.get_state(), torch_rng=torch.get_rng_state(),
+                        lineage=lineage, samples_seen=samples_seen, train_bins=train_bins,
+                        allocation_generator=allocation_gen.get_state() if allocation_gen is not None else None,
                         cuda_rng=torch.cuda.get_rng_state(args.device) if device_type == "cuda" else None))
         write_json_atomic(args.out / "history.json", history)
 
@@ -124,7 +168,12 @@ def train(args):
 
     def loss(b, rng):
         with torch.autocast(device_type, dtype=torch.bfloat16, enabled=bf16):
-            return model.training_loss(b, generator=rng, length_weight=p["length_weight"], anchor_weight=p["anchor_weight"])
+            return model.training_loss(b, generator=rng, allocation_generator=allocation_gen,
+                                       length_weight=p["length_weight"], anchor_weight=p["anchor_weight"], diagnostics=bool(arm))
+
+    def accuracies(metrics):
+        return {f"{k}_accuracy": metrics[f"{k}_correct"] / metrics[f"{k}_bins"] if metrics[f"{k}_bins"] else None
+                for k in ("occupied", "void")}
 
     print(f"Anchored DFM: {sum(p.numel() for p in model.parameters()):,} parameters; train={counts['train']:,}, "
           f"val={counts['val']:,}, device={args.device}, bf16={bf16}, resume_step={step}", flush=True)
@@ -132,7 +181,7 @@ def train(args):
         if max_steps is not None and step >= max_steps and batch_index < num_batches:
             break
         model.train()
-        for b, _ in batches("train", epoch, batch_index):
+        for b, count in batches("train", epoch, batch_index):
             optimizer.zero_grad(set_to_none=True)
             losses = loss(b, gen)
             if not torch.isfinite(losses["loss"]):
@@ -141,29 +190,44 @@ def train(args):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
             step, batch_index = step + 1, batch_index + 1
+            samples_seen += count
             for name in totals:
                 totals[name] += float(losses[name].detach())
+            if arm:
+                for name in train_bins:
+                    train_bins[name] += int(losses[name])
             if step % args.save_every == 0:
                 save()
             if step % log_every == 0:
                 print(f"Epoch {epoch + 1}/{args.epochs} batch {batch_index}/{num_batches} step={step} "
-                      + " ".join(f"{name}={value / batch_index:.5f}" for name, value in totals.items()), flush=True)
+                      + " ".join(f"{name}={value / batch_index:.5f}" for name, value in totals.items())
+                      + (f" samples={samples_seen:,} {accuracies(train_bins)}" if arm else ""), flush=True)
             if max_steps is not None and step >= max_steps:
                 break
         if batch_index < num_batches:
             break
         model.eval()
         valid = {name: 0. for name in totals}
+        val_bins = dict.fromkeys(BIN_METRICS, 0)
         val_rng = torch.Generator(device=args.device).manual_seed(p["seed"] + 9)
         with torch.no_grad():
             for b, count in batches("val", epoch):
-                for name, value in loss(b, val_rng).items():
-                    valid[name] += float(value) * count
+                losses = loss(b, val_rng)
+                for name in valid:
+                    valid[name] += float(losses[name]) * count
+                if arm:
+                    for name in val_bins:
+                        val_bins[name] += int(losses[name])
         history.append(dict(epoch=epoch + 1, step=step, train={k: v / batch_index for k, v in totals.items()},
                             val={k: v / counts["val"] for k, v in valid.items()}))
+        if arm:
+            history[-1].update(samples_seen=samples_seen, train_bins=train_bins, val_bins=val_bins)
+            history[-1]["train"].update(accuracies(train_bins))
+            history[-1]["val"].update(accuracies(val_bins))
         print(history[-1], flush=True)
         epoch, batch_index = epoch + 1, 0
         totals = dict.fromkeys(totals, 0.)
+        train_bins = dict.fromkeys(train_bins, 0)
         save()
     save()
     print(f"Saved {output} (epoch={epoch}, step={step}, next_batch={batch_index})", flush=True)
@@ -253,7 +317,11 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     t = sub.add_parser("train")
     t.add_argument("--config", type=Path, default=Path("configs/anchored_depth_field_pilot.yaml"))
-    t.add_argument("--resume", type=Path)
+    restart = t.add_mutually_exclusive_group()
+    restart.add_argument("--resume", type=Path)
+    restart.add_argument("--init-weights", type=Path, help="Start a fork from weights only, with fresh optimizer and counters.")
+    t.add_argument("--fork-arm", choices=FORK_ARMS)
+    t.add_argument("--expect-source-step", type=int)
     t.add_argument("--data", type=Path, help="Use finalized exact-TMM training/validation shards.")
     t.add_argument("--epochs", type=int, default=10)
     t.add_argument("--batch-size", type=int, default=8)

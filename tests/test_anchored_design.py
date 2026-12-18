@@ -11,7 +11,7 @@ from optollama.data.anchored_design import Goal, batch_conditions, load_recipe
 from optollama.data.anchored_design_pilot import FAMILIES, pilot_example
 from optollama.data.anchored_design_shards import ShardedDesignData, build_task, finalize, make_plan
 from optollama.data.solar_coating_shards import write_json_atomic
-from optollama.model.anchored_depth_field_dfm import budgeted_capacity
+from optollama.model.anchored_depth_field_dfm import budgeted_capacity, training_allocations
 from scripts.anchored_design import build, infer, read_checkpoint, train
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -77,6 +77,116 @@ def test_empty_interface_and_all_closed_batch(recipe, config):
     assert sampled["capacity"].sum().item() == 0
     assert (sampled["fields"] == -1).all()
     assert bare.assemble((sampled["fields"][0, 0].tolist(),), ()) == ()
+
+
+def test_oracle_hints_use_the_same_sampler_and_keep_closed_gaps_empty(recipe, config):
+    model = build(config).eval()
+    b = batch_conditions([recipe], model.max_candidates)
+    oracle = torch.tensor([[19, 11, 0, 9]])
+    rng = lambda: torch.Generator().manual_seed(7)
+    reference = model.sample(b, steps=3, generator=rng(), depth_hints=oracle)
+    repeated = model.sample(b, steps=3, generator=rng(), depth_hints=oracle)
+    assert torch.equal(reference["hints"], oracle)
+    assert torch.equal(reference["fields"], repeated["fields"])
+    assert (reference["capacity"] >= oracle).all()
+    assert reference["capacity"][0, 2] == 0
+    assert reference["capacity"].sum() <= b["budget"][0]
+    with pytest.raises(ValueError, match="integer allocations"):
+        model.sample(b, steps=1, depth_hints=torch.tensor([[19, 11, 1, 9]]))
+
+
+def test_hint_and_capacity_can_be_replayed_independently(recipe, config):
+    model = build(config).eval()
+    b = batch_conditions([recipe], model.max_candidates)
+    hints = torch.tensor([[27, 11, 0, 9]])
+    caps = torch.tensor([[3, 7, 0, 1]])
+    rng = torch.Generator().manual_seed(7)
+    result = model.sample(b, steps=2, generator=rng, depth_hints=hints, fixed_capacity=caps)
+    assert torch.equal(result["hints"], hints)
+    assert torch.equal(result["capacity"], caps)
+    inactive = torch.arange(result["fields"].shape[-1]) >= caps[..., None]
+    assert (result["fields"][inactive] == -1).all()
+    with pytest.raises(ValueError, match="integer allocations"):
+        model.sample(b, steps=1, depth_hints=hints, fixed_capacity=torch.tensor([[3, 7, 1, 1]]))
+
+
+def test_nonzero_policy_keeps_four_draws_and_only_allocates_open_gaps(recipe):
+    from optollama.evaluation.anchored_development import mixed_depth_hints
+
+    recipe = replace(recipe, closed_gaps=(0, 2))
+    recorded = [(0, i, 0, i + 1) for i in range(8)]
+    hints = mixed_depth_hints(recipe, recorded)
+    assert hints[:4] == tuple(recorded[:4])
+    assert hints[4:] == ((0, 27, 0, 0), (0, 0, 0, 27), (0, 16, 0, 16), (0, 27, 0, 27))
+    assert all(0 < sum(row) <= recipe.budget_bins for row in hints[4:])
+    with pytest.raises(ValueError, match="MC8"):
+        mixed_depth_hints(recipe, recorded[:4])
+
+
+def test_training_allocations_never_cut_off_labels_or_modify_closed_gaps():
+    reference = torch.tensor([[19, 0, 0, 11], [7, 0, 0, 3], [0, 0, 0, 0]]).repeat(256, 1)
+    opened = torch.tensor([[True, True, False, True], [True, False, False, True], [False] * 4]).repeat(256, 1)
+    budget = torch.tensor([100, 10, 0]).repeat(256)
+    settings = dict(capacity_mix=(.25, .50, .25), hint_mix=(.50, .25, .25))
+
+    def draw():
+        return training_allocations(reference, opened, budget, 12, 4, settings, torch.Generator().manual_seed(74))
+
+    hints, caps = draw()
+    assert all(torch.equal(x, y) for x, y in zip((hints, caps), draw(), strict=True))
+    assert ((caps >= reference).all() and (caps.sum(1) <= budget).all())
+    assert not caps[~opened].any() and not hints[~opened].any()
+    assert torch.equal(caps[1::3], reference[1::3])
+    assert (caps[::3, 1] > 0).any() and caps[::3].unique(dim=0).size(0) > 20
+    assert (hints[opened] == -1).any() and (hints[opened] == 0).any()
+    assert (hints > caps).any()
+
+
+def test_forks_share_source_and_allocation_rng_survives_resume(tmp_path, config):
+    from scripts.benchmark_anchored_forks import matched_checkpoints
+
+    pytest.importorskip("tmm")
+    source_cfg = tmp_path / "source.yaml"
+    source_cfg.write_text(yaml.safe_dump(config))
+    shared = dict(config=source_cfg, device="cpu", epochs=1, batch_size=2, save_every=1, resume=None)
+    train(Namespace(**shared, max_steps=1, out=tmp_path / "source"))
+    source = tmp_path / "source" / "progress.pt"
+    fork_cfg = tmp_path / "fork.yaml"
+    fork_cfg.write_text(yaml.safe_dump(config | {"allocation_training": {
+        "capacity_mix": [.25, .50, .25], "hint_mix": [.50, .25, .25],
+    }}))
+    shared["config"] = fork_cfg
+    for arm, out, steps in (("control", "control", 3), ("anchored-02", "interrupted", 1), ("anchored-02", "full", 3)):
+        train(Namespace(**shared, init_weights=source, expect_source_step=1, fork_arm=arm, max_steps=steps, out=tmp_path / out))
+    progress = tmp_path / "interrupted" / "progress.pt"
+    train(Namespace(**(shared | {"resume": progress}), fork_arm="anchored-02", max_steps=3, out=progress.parent))
+    a, b = read_checkpoint(progress), read_checkpoint(tmp_path / "full" / "progress.pt")
+    assert a["history"] == b["history"] and a["samples_seen"] == 6 and a["lineage"]["step"] == 1
+    assert a["history"][0]["val_bins"]["occupied_bins"] > 0
+    assert all(torch.equal(v, b["model"][k]) for k, v in a["model"].items())
+    models, _, exposure = matched_checkpoints((tmp_path / "control" / "progress.pt", progress))
+    assert set(models) == {"control", "anchored-02"} and exposure["samples_seen"] == 6
+    assert models["control"].allocation_training is None and models["anchored-02"].allocation_training is not None
+
+
+def test_shared_development_repair_and_budget_keep_anchors(recipe):
+    from optollama.evaluation.anchored_development import (
+        physical_stack, process_repair, refine_starts, valid_gaps,
+    )
+
+    pytest.importorskip("tmm")
+    draft = tuple(replace(a, lock="exact", bounds_nm=None) for a in recipe.draft if a.lock != "editable")
+    r = replace(recipe, draft=draft, views=(recipe.views[0],), goals=(recipe.goals[0],))
+    bad = ((("low", 45.), ("high", 5.), ("low", 20.)), (), (), (("high", 50.),))
+    repaired = process_repair(bad, 20, 2)
+    assert repaired == ((("low", 70.),), (), (), (("high", 50.),))
+    assert valid_gaps(r, repaired, 20, 2)
+    assert not valid_gaps(r, bad, 20, 2)
+    out = refine_starts(r, [bad, ((("low", 55.),), (), (), (("high", 35.),))], 20, 2, 9)
+    assert 4 <= out["calls"] <= 9
+    assert out["winner"]["rank"] <= out["start_best"]["rank"]
+    stack = physical_stack(r, out["winner"]["design"])
+    assert all(dict(stack)[a.id] is a.layer for a in r.anchors)
 
 
 def test_patch_padding_isolated_and_gaps_attend_jointly(recipe, config):
