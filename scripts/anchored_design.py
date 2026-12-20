@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
+import shutil
 from collections import defaultdict
 from dataclasses import asdict, replace
 from functools import lru_cache
@@ -32,7 +34,8 @@ def build(conf):
     model = OpenVocabularyDepthFieldConfig.from_dict(conf["model"])
     if model.depth_bins < 8 or model.depth_bins > 2000:
         raise ValueError("Set model.depth_bins between 8 and 2000 for the 5 nm editable grid.")
-    settings = conf["allocation_training"] if conf.get("fork_arm") == "anchored-02" else None
+    randomized = conf.get("fork_arm") == "anchored-02" or conf.get("training", {}).get("from_scratch", False)
+    settings = conf["allocation_training"] if randomized else None
     return AnchoredDepthFieldDFM(model, DiscreteFlowConfig.from_dict(conf["flow"]), conf["revision"],
                                 conf.get("context_tokens", 12), settings)
 
@@ -67,12 +70,43 @@ def save_checkpoint(path, payload):
     temp.replace(path)
 
 
+def preserve_epoch(source, epoch):
+    dest = source.with_name(f"epoch-{epoch:04d}.pt")
+    if not dest.exists():
+        tmp = dest.with_suffix(".tmp")
+        shutil.copyfile(source, tmp)
+        tmp.replace(dest)
+
+
+def sample_lr(training, peak, seen, per_epoch):
+    """Keep the original schedule horizon even when Slurm jobs stop at individual epochs."""
+    warm = training["warmup_samples"]
+    total = training["epochs"] * per_epoch
+    if not 0 < warm < total or not 0 < training["start_lr"] <= peak or not 0 < training["end_lr"] <= peak:
+        raise ValueError("Invalid warmup, LR range or training horizon.")
+    if seen < warm:
+        return training["start_lr"] + (peak - training["start_lr"]) * seen / warm
+    progress = min(1., (seen - warm) / (total - warm))
+    return training["end_lr"] + (peak - training["end_lr"]) * (1 + math.cos(math.pi * progress)) / 2
+
+
+def sampling_steps(conf, override):
+    return conf.get("sampling", {}).get("steps", 16) if override is None else override
+
+
 def train(args):
     conf = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     arm = getattr(args, "fork_arm", None)
     source = getattr(args, "init_weights", None)
     expect_step = getattr(args, "expect_source_step", None)
-    if "allocation_training" in conf or arm or source or expect_step is not None:
+    training = conf.get("training", {})
+    scratch = training.get("from_scratch", False)
+    if scratch:
+        if arm or source or expect_step is not None or "fork_arm" in conf:
+            raise ValueError("Fresh training does not accept a fork or source weights. Use --resume only for this run.")
+        if args.epochs > training["epochs"]:
+            raise ValueError("Requested epochs exceed the configured schedule horizon.")
+    elif "allocation_training" in conf or arm or source or expect_step is not None:
         if (arm not in FORK_ARMS or "allocation_training" not in conf or bool(source) == bool(args.resume)
                 or (expect_step is not None and not source)):
             raise ValueError("Forks require an allocation config, --fork-arm, and exactly one of --init-weights or --resume.")
@@ -86,6 +120,8 @@ def train(args):
     if p.get("require_shards", False) and data_path is None:
         raise ValueError("This configuration requires --data pointing to finalized training shards.")
     dataset = ShardedDesignData(data_path, conf, args.batch_size, args.device) if data_path else None
+    if scratch and dataset and dataset.manifest["rows"] != {"train": p["train_examples"], "val": p["val_examples"]}:
+        raise ValueError("Shard row counts do not match the configured training and validation sizes.")
     dataset_id = dataset.id if dataset else None
     device_type = torch.device(args.device).type
     bf16 = bool(conf.get("training", {}).get("bf16", False))
@@ -105,7 +141,9 @@ def train(args):
     model = build(conf).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=p["learning_rate"])
     gen = torch.Generator(device=args.device).manual_seed(p["seed"] + 41)
-    allocation_gen = torch.Generator(device=args.device).manual_seed(p["seed"] + 59) if arm == "anchored-02" else None
+    allocation_gen = (torch.Generator(device=args.device).manual_seed(p["seed"] + 59)
+                      if model.allocation_training is not None else None)
+    diagnostics = bool(arm or scratch)
     step, epoch, batch_index, history = 0, 0, 0, []
     lineage, samples_seen = None, 0
     train_bins = dict.fromkeys(BIN_METRICS, 0)
@@ -138,6 +176,8 @@ def train(args):
         if allocation_gen is not None:
             allocation_gen.set_state(state["allocation_generator"])
         del state
+        if training.get("save_epochs") and epoch and not batch_index:
+            preserve_epoch(args.resume, epoch)
 
     def save():
         save_checkpoint(output, dict(format=FORMAT, config=conf, model=model.state_dict(), optimizer=optimizer.state_dict(),
@@ -169,7 +209,7 @@ def train(args):
     def loss(b, rng):
         with torch.autocast(device_type, dtype=torch.bfloat16, enabled=bf16):
             return model.training_loss(b, generator=rng, allocation_generator=allocation_gen,
-                                       length_weight=p["length_weight"], anchor_weight=p["anchor_weight"], diagnostics=bool(arm))
+                                       length_weight=p["length_weight"], anchor_weight=p["anchor_weight"], diagnostics=diagnostics)
 
     def accuracies(metrics):
         return {f"{k}_accuracy": metrics[f"{k}_correct"] / metrics[f"{k}_bins"] if metrics[f"{k}_bins"] else None
@@ -182,6 +222,8 @@ def train(args):
             break
         model.train()
         for b, count in batches("train", epoch, batch_index):
+            if scratch:
+                optimizer.param_groups[0]["lr"] = sample_lr(training, p["learning_rate"], samples_seen, counts["train"])
             optimizer.zero_grad(set_to_none=True)
             losses = loss(b, gen)
             if not torch.isfinite(losses["loss"]):
@@ -193,7 +235,7 @@ def train(args):
             samples_seen += count
             for name in totals:
                 totals[name] += float(losses[name].detach())
-            if arm:
+            if diagnostics:
                 for name in train_bins:
                     train_bins[name] += int(losses[name])
             if step % args.save_every == 0:
@@ -201,7 +243,8 @@ def train(args):
             if step % log_every == 0:
                 print(f"Epoch {epoch + 1}/{args.epochs} batch {batch_index}/{num_batches} step={step} "
                       + " ".join(f"{name}={value / batch_index:.5f}" for name, value in totals.items())
-                      + (f" samples={samples_seen:,} {accuracies(train_bins)}" if arm else ""), flush=True)
+                      + (f" lr={optimizer.param_groups[0]['lr']:.4g}" if scratch else "")
+                      + (f" samples={samples_seen:,} {accuracies(train_bins)}" if diagnostics else ""), flush=True)
             if max_steps is not None and step >= max_steps:
                 break
         if batch_index < num_batches:
@@ -215,21 +258,26 @@ def train(args):
                 losses = loss(b, val_rng)
                 for name in valid:
                     valid[name] += float(losses[name]) * count
-                if arm:
+                if diagnostics:
                     for name in val_bins:
                         val_bins[name] += int(losses[name])
         history.append(dict(epoch=epoch + 1, step=step, train={k: v / batch_index for k, v in totals.items()},
                             val={k: v / counts["val"] for k, v in valid.items()}))
-        if arm:
+        if diagnostics:
             history[-1].update(samples_seen=samples_seen, train_bins=train_bins, val_bins=val_bins)
             history[-1]["train"].update(accuracies(train_bins))
             history[-1]["val"].update(accuracies(val_bins))
+        if scratch:
+            history[-1]["lr"] = optimizer.param_groups[0]["lr"]
         print(history[-1], flush=True)
         epoch, batch_index = epoch + 1, 0
         totals = dict.fromkeys(totals, 0.)
         train_bins = dict.fromkeys(train_bins, 0)
         save()
-    save()
+        if training.get("save_epochs"):
+            preserve_epoch(output, epoch)
+    if not scratch or batch_index or not output.exists():
+        save()
     print(f"Saved {output} (epoch={epoch}, step={step}, next_batch={batch_index})", flush=True)
 
 
@@ -271,6 +319,7 @@ def infer(model, recipe, args, *, seed, spectra=True):
 def evaluate(args):
     state = read_checkpoint(args.checkpoint)
     conf = state["config"]
+    args.steps = sampling_steps(conf, args.steps)
     model = build(conf).to(args.device).eval()
     model.load_state_dict(state["model"])
     if args.action == "sample":
@@ -334,7 +383,7 @@ def main():
     b.add_argument("--examples", type=int, default=12)
     for p in (s, b):
         p.add_argument("--checkpoint", type=Path, required=True)
-        p.add_argument("--steps", type=int, default=16)
+        p.add_argument("--steps", type=int, help="Override the checkpoint sampling steps (legacy default 16).")
         p.add_argument("--mc", type=int, default=4)
         p.add_argument("--temperature", type=float, default=.5)
         p.add_argument("--seed", type=int, default=42)

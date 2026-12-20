@@ -194,3 +194,53 @@ sbatch jobscripts/prepare_anchored_design_shards.sh "$dataset" --finalize
 ```
 
 The finalizer checks task metadata, family splits and row counts. Inspect `manifest.json` for `task_counts` by split. Each part includes `design_task` (0-4 in table order) and `family_id`. Load with the 03 config and standard anchored shard reader. Training is a separate step.
+
+## Anchored 04: 5M examples, 10 epochs
+
+This is a new model, not a continuation of 03. The seed and engineering-v1 mix are retained;
+the training corpus expands to 5M total rows, plus 10,240 validation rows. The new
+640-wide backbone has 12 blocks and 10 heads. Training draws continuous flow times.
+Sampling defaults to 32 updates; use 16 for a matched comparison with 03.
+
+From the HPC repo root with the same virtual environment and material files as 03:
+
+```bash
+bash jobscripts/submit_anchored_design_04.sh plan
+bash jobscripts/submit_anchored_design_04.sh generate
+```
+
+The second command submits 784 CPU tasks (up to 32 concurrently on big) and a dependent
+finalizer. Wait for successful finalization. Use an isolated output directory for a
+two-update GPU memory check; this is not a worst-case sequence-length test.
+
+```bash
+base="${OPTOLLAMA_DATA_PATH:-$PWD/data}"
+sbatch jobscripts/train_anchored_depth_field_04.sh "$base/anchored_design_5m_v4" \
+  "$base/anchor04-smoke" --max-steps 2 --save-every 1
+# After the smoke job succeeds:
+bash jobscripts/submit_anchored_design_04.sh train
+```
+
+Ten sequential Slurm jobs each request one H200 and stop after one more epoch.
+Batch size 16, BF16 with FP32 attention. The LR warms up over 250k examples to
+6e-5, then decays to 6e-6 over the rest of the 50M-example schedule. The output
+directory `output_ANCHORED_DEPTH_FIELD_04` holds rolling `progress.pt` (every 1,000
+updates and at epoch boundaries), `history.json`, and `epoch-NNNN.pt` snapshots.
+After a failure, cancel any remaining jobs from the old chain and run
+`bash jobscripts/submit_anchored_design_04.sh resume` once the old chain has stopped.
+If there is no progress checkpoint yet, use `train` instead.
+
+Benchmark on the original frozen suite (copy the original suite.json to the HPC):
+
+```bash
+out="$base/output_ANCHORED_DEPTH_FIELD_04"
+srun -p gpu --constraint=H200 --nodes=1 --ntasks=1 --gres=gpu:1 \
+  --mem=32G --cpus-per-task=6 --cpu-bind=none \
+  "$HOME/.venv/optollama/bin/python" -u -m scripts.benchmark_anchored_temperatures \
+  --suite-dir "$base/anchored_development_v1" --checkpoint "$out/epoch-0001.pt" \
+  --out "$out/benchmark-e01-s16" --steps 16 --temperatures 0.5
+```
+
+Use a different output directory and `--steps 32` for the longer trajectory.
+The benchmark uses eight proposals and a 32-call optical budget per brief and
+temperature. Use the same temperature list to resume an interrupted sweep.

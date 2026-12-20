@@ -12,7 +12,7 @@ from optollama.data.anchored_design_pilot import FAMILIES, pilot_example
 from optollama.data.anchored_design_shards import ShardedDesignData, build_task, finalize, make_plan
 from optollama.data.solar_coating_shards import write_json_atomic
 from optollama.model.anchored_depth_field_dfm import budgeted_capacity, training_allocations
-from scripts.anchored_design import build, infer, read_checkpoint, train
+from scripts.anchored_design import build, infer, read_checkpoint, sample_lr, sampling_steps, train
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -315,3 +315,36 @@ def test_diverse_families_use_fixed_topology_partitions():
         assert family_split(int(sample.family.split("-")[1])) == split
         assert len(sample.recipe.candidates) == 12
         assert sample.recipe.budget_bins == 2000
+
+
+def test_anchored_04_schedule_and_fresh_resume(tmp_path, config):
+    pytest.importorskip("tmm")
+    conf = yaml.safe_load((ROOT / "configs/anchored_depth_field_04.yaml").read_text())
+    settings = conf["training"]
+    peak = conf["pilot"]["learning_rate"]
+    assert sample_lr(settings, peak, 0, 5_000_000) == settings["start_lr"]
+    assert sample_lr(settings, peak, 250_000, 5_000_000) == pytest.approx(peak)
+    assert sample_lr(settings, peak, 50_000_000, 5_000_000) == settings["end_lr"]
+    assert sampling_steps(config, None) == 16
+    assert sampling_steps(conf, None) == 32
+    assert sampling_steps(conf, 64) == 64
+    config.update(training=dict(settings, bf16=False, warmup_samples=4),
+                  allocation_training=conf["allocation_training"], sampling=conf["sampling"])
+    cfg = tmp_path / "model.yaml"
+    cfg.write_text(yaml.safe_dump(config))
+    run = tmp_path / "split"
+    common = dict(config=cfg, device="cpu", batch_size=2, save_every=1, max_steps=None)
+    train(Namespace(**common, epochs=1, resume=None, out=run))
+    first = run / "epoch-0001.pt"
+    state = read_checkpoint(first)
+    assert state["lineage"] is None and state["allocation_generator"] is not None
+    assert state["samples_seen"] == 6 and state["step"] == 3
+    train(Namespace(**common, epochs=2, resume=run / "progress.pt", out=run))
+    train(Namespace(**common, epochs=2, resume=None, out=tmp_path / "direct"))
+    assert read_checkpoint(first)["epoch"] == 1
+    a = read_checkpoint(run / "epoch-0002.pt")
+    b = read_checkpoint(tmp_path / "direct" / "progress.pt")
+    assert a["history"] == b["history"] and a["samples_seen"] == 12
+    assert all(torch.equal(value, b["model"][name]) for name, value in a["model"].items())
+    with pytest.raises(ValueError, match="source weights"):
+        train(Namespace(**common, epochs=1, resume=None, init_weights=first, out=tmp_path / "bad"))
