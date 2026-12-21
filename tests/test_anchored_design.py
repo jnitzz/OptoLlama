@@ -11,7 +11,7 @@ from optollama.data.anchored_design import Goal, batch_conditions, load_recipe
 from optollama.data.anchored_design_pilot import FAMILIES, pilot_example
 from optollama.data.anchored_design_shards import ShardedDesignData, build_task, finalize, make_plan
 from optollama.data.solar_coating_shards import write_json_atomic
-from optollama.model.anchored_depth_field_dfm import budgeted_capacity, training_allocations
+from optollama.model.anchored_depth_field_dfm import budgeted_capacity, split_endpoint_logits, training_allocations
 from scripts.anchored_design import build, infer, read_checkpoint, sample_lr, sampling_steps, train
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,6 +93,140 @@ def test_oracle_hints_use_the_same_sampler_and_keep_closed_gaps_empty(recipe, co
     assert reference["capacity"].sum() <= b["budget"][0]
     with pytest.raises(ValueError, match="integer allocations"):
         model.sample(b, steps=1, depth_hints=torch.tensor([[19, 11, 1, 9]]))
+
+
+def test_split_temperatures_preserve_seeded_depth_and_shared_sampling(recipe, config, monkeypatch):
+    model = build(config).eval()
+    b = batch_conditions([recipe] * 4, model.max_candidates)
+    recorded = []
+    endpoint = model._sample_endpoint
+
+    def trace(*args, **kwargs):
+        recorded.append(kwargs["temperature"])
+        return endpoint(*args, **kwargs)
+
+    monkeypatch.setattr(model, "_sample_endpoint", trace)
+
+    def sample(**kwargs):
+        return model.sample(b, steps=3, generator=torch.Generator().manual_seed(7), **kwargs)
+
+    shared = sample(temperature=1.)
+    explicit = sample(temperature=.5, depth_temperature=1., material_temperature=1.)
+    assert all(torch.equal(shared[k], explicit[k]) for k in shared)
+    split = sample(temperature=.5, depth_temperature=1.)
+    repeated = sample(temperature=1., material_temperature=.5)
+    assert recorded == [1.] * 6 + [.5] * 6
+    for key in ("hints", "capacity"):
+        assert torch.equal(split[key], shared[key])
+    assert all(torch.equal(split[k], repeated[k]) for k in split)
+    explicit_void = sample(depth_temperature=1., material_temperature=.5, void_temperature=.5)
+    assert all(torch.equal(split[k], explicit_void[k]) for k in split)
+    three = sample(depth_temperature=1., material_temperature=.5, void_temperature=1.)
+    for key in ("hints", "capacity"):
+        assert torch.equal(three[key], shared[key])
+    assert recorded[-3:] == [1.] * 3
+    for bad in (0., -1., float("inf"), float("nan")):
+        for key in ("depth_temperature", "material_temperature", "void_temperature"):
+            with pytest.raises(ValueError, match="positive and finite"):
+                sample(**{key: bad})
+
+
+def test_scheduled_material_sampling(recipe, config, monkeypatch):
+    import optollama.model.anchored_depth_field_dfm as anchored
+
+    model = build(config).eval()
+    b = batch_conditions([recipe] * 4, model.max_candidates)
+
+    def sample(**kwargs):
+        return model.sample(b, steps=16, depth_temperature=1., void_temperature=1.,
+                            generator=torch.Generator().manual_seed(7), **kwargs)
+
+    fixed = sample(material_temperature=.5)
+    constant = sample(material_temperature_schedule=[.5] * 4)
+    assert all(torch.equal(fixed[k], constant[k]) for k in fixed)
+    with pytest.raises(ValueError, match="either"):
+        sample(material_temperature=.5, material_temperature_schedule=[1., .5])
+
+    recorded = []
+    split = anchored.split_endpoint_logits
+
+    def trace(logits, material_temperature, void_temperature):
+        recorded.append((material_temperature, void_temperature))
+        return split(logits, material_temperature, void_temperature)
+
+    monkeypatch.setattr(anchored, "split_endpoint_logits", trace)
+    schedule = [1., .75, .5, .15]
+    assert anchored.material_temperatures(16, schedule) == [t for t in schedule for _ in range(4)]
+    scheduled = sample(material_temperature_schedule=schedule)
+    # The first four steps have equal VOID and material temperatures and bypass the split.
+    assert recorded == [(t, 1.) for t in schedule[1:] for _ in range(4)]
+    for key in ("hints", "capacity"):
+        assert torch.equal(fixed[key], scheduled[key])
+    repeated = sample(material_temperature_schedule=schedule)
+    assert all(torch.equal(scheduled[k], repeated[k]) for k in scheduled)
+
+
+def test_material_temperature_phases():
+    from optollama.model.anchored_depth_field_dfm import material_temperatures
+
+    assert material_temperatures(5, [1., .5]) == [1., 1., 1., .5, .5]
+    for bad in ([], [0.], [-1.], [float("inf")], [float("nan")], [1.] * 5):
+        with pytest.raises(ValueError):
+            material_temperatures(4, bad)
+
+
+@pytest.mark.parametrize("void_t", [1., .7])
+def test_void_and_conditional_material_probabilities(void_t):
+    logits = torch.tensor([[[1., 2., -torch.inf, 1.5], [-2., -.5, -torch.inf, 0.]]])
+    for material_t in (.3, 1.5):
+        joint = split_endpoint_logits(logits, material_t, void_t).softmax(-1)
+        expected = (logits / void_t).softmax(-1)
+        torch.testing.assert_close(joint[..., -1], expected[..., -1])
+        conditional = joint[..., :-1] / joint[..., :-1].sum(-1, keepdim=True)
+        torch.testing.assert_close(conditional, (logits[..., :-1] / material_t).softmax(-1))
+        assert not joint[..., 2].any()
+
+
+def test_material_temperature_alone_does_not_move_fixed_logit_stop(config):
+    model = build(config).eval()
+    logits = torch.full((1, 4, model.num_materials), -torch.inf)
+    logits[..., :2] = 0.
+    # log(2) - 0.5 is positive, whereas log(2) - 0.5 / 0.5 is negative.
+    logits[..., model.void_id] = torch.tensor([.5, .5, 2., 2.])
+
+    def occupied(scores, temp):
+        ids = model._sample_endpoint(scores, torch.tensor([4]), final=True, temperature=temp, top_k=0,
+                                     deterministic=False, generator=torch.Generator().manual_seed(7))
+        return (ids != model.void_id).tolist()
+
+    assert occupied(logits, 1.) == [[True, True, False, False]]
+    assert occupied(logits, .5) == [[False] * 4]
+    assert occupied(split_endpoint_logits(logits, .5, 1.), 1.) == occupied(logits, 1.)
+
+
+def test_benchmark_temperature_cases():
+    from scripts.benchmark_anchored_temperatures import temperature_cases
+
+    args = Namespace(temperatures=[.5, 1.], depth_temperature=None, material_temperature=None,
+                     void_temperature=None, reuse_03=None)
+    assert temperature_cases(args) == [("0.5", "t0.5", .5, .5, .5), ("1.0", "t1", 1., 1., 1.)]
+    args.depth_temperature = 1.
+    args.material_temperature = .5
+    with pytest.raises(ValueError, match="both split"):
+        temperature_cases(args)
+    args.temperatures = None
+    assert temperature_cases(args) == [("d1-m0.5", "d1-m0.5", 1., .5, .5)]
+    args.void_temperature = 1.
+    assert temperature_cases(args) == [("d1-v1-m0.5", "d1-v1-m0.5", 1., .5, 1.)]
+    args.material_temperature = None
+    with pytest.raises(ValueError, match="both split"):
+        temperature_cases(args)
+    args.material_temperature_schedule = [1., .75, .5, .15]
+    name = "d1-v1-schedule-1-0.75-0.5-0.15"
+    assert temperature_cases(args) == [(name, name, 1., None, 1.)]
+    args.void_temperature = None
+    with pytest.raises(ValueError, match="requires depth and VOID"):
+        temperature_cases(args)
 
 
 def test_hint_and_capacity_can_be_replayed_independently(recipe, config):

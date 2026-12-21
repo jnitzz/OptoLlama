@@ -8,9 +8,38 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .anchored_structure import continuity_loss, corrupt_visible, validate_structure
 from .depth_field_diffusion import attention_forward
 from .open_vocab_depth_field_dfm import dfm_step_flip_probability
 from .open_vocab_depth_field_length import OpenVocabularyRevisableLengthDFM, active_bins
+
+
+def sampling_temperatures(temperature, depth_temperature=None, material_temperature=None, void_temperature=None):
+    """Without an explicit VOID override, retain the joint denoiser temperature."""
+    depth = temperature if depth_temperature is None else depth_temperature
+    material = temperature if material_temperature is None else material_temperature
+    void = material if void_temperature is None else void_temperature
+    if not all(math.isfinite(t) and t > 0 for t in (depth, material, void)):
+        raise ValueError("Depth, material and VOID temperatures must be positive and finite.")
+    return depth, material, void
+
+
+def material_temperatures(steps, schedule):
+    """Assign successive temperatures to equal fractions of the denoising trajectory."""
+    if not schedule or len(schedule) > steps or not all(math.isfinite(t) and t > 0 for t in schedule):
+        raise ValueError("Provide 1 to steps positive, finite material temperatures.")
+    return [schedule[step * len(schedule) // steps] for step in range(steps)]
+
+
+def split_endpoint_logits(logits, material_temperature, void_temperature):
+    """Preserve the VOID marginal at void_temperature; sharpen only P(material | occupied)."""
+    scores = torch.nan_to_num(logits.float(), nan=0., posinf=1e4, neginf=-1e4)
+    occupancy = scores / max(void_temperature, 1e-6)
+    void_log_odds = occupancy[..., -1:] - occupancy[..., :-1].logsumexp(dim=-1, keepdim=True)
+    # Material logits now have unit total mass. The existing final prefix decoder
+    # thus receives the same occupied-vs-VOID log odds as the intermediate draws.
+    conditional = F.log_softmax(scores[..., :-1] / max(material_temperature, 1e-6), dim=-1)
+    return torch.cat((conditional, void_log_odds), dim=-1)
 
 
 def budgeted_capacity(required, opened, budget, slack):
@@ -62,8 +91,11 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
 
     process = "anchored_depth_field_dfm"
 
-    def __init__(self, config, flow, revision, context_tokens=12, allocation_training=None):
+    def __init__(self, config, flow, revision, context_tokens=12, allocation_training=None, structural_training=None):
         super().__init__(config, flow, {"REVISION": revision})
+        self.structural_training = structural_training
+        if structural_training is not None:
+            validate_structure(structural_training)
         d = self.d_model
         if config.spectrum_shape[0] != 2 or context_tokens <= 0:
             raise ValueError("Anchored queries need value and weight channels and positive context token count.")
@@ -216,7 +248,7 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         return max(1, math.ceil(capacity.max().item() / self.depth_patch_size)) * self.depth_patch_size
 
     def training_loss(self, b, *, generator=None, allocation_generator=None, length_weight=.1, anchor_weight=.1,
-                      diagnostics=False):
+                      diagnostics=False, defect_generator=None):
         reference = b["lengths"]
         if self.training and self.allocation_training is not None:
             hints, capacity = training_allocations(reference, b["gap_open"], b["budget"], self.slack_bins,
@@ -236,6 +268,12 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         valid = active_bins(capacity.flatten(), width).reshape_as(labels)
         corrupt = self._decisions(partition, blocks, self.noise_probability(t).repeat_interleave(reference.size(1)), generator)
         x = labels.masked_fill(corrupt.reshape_as(valid) & valid, self.mask_id)
+        structure = self.structural_training
+        if structure is not None:
+            occupied = valid & (labels != self.void_id)
+            if self.training:
+                x = corrupt_visible(x, occupied, b["candidate_valid"], t, structure,
+                                    defect_generator if defect_generator is not None else generator)
         condition = self.conditions(b)
         logits = self.denoise(x, capacity, hints, t, condition)
         token_error = F.cross_entropy(logits.flatten(0, 2).float(), labels.flatten(), reduction="none").reshape_as(labels)
@@ -246,6 +284,10 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         anchor = ((condition[-1] - b["anchor_fraction"]).abs() * bounded).sum() / bounded.sum().clamp_min(1)
         losses = {"loss": material + length_weight * length + anchor_weight * anchor,
                   "material_loss": material, "length_loss": length, "anchor_loss": anchor}
+        if structure is not None:
+            continuity = continuity_loss(logits, labels, occupied)
+            losses.update(base_loss=losses["loss"], continuity_loss=continuity)
+            losses["loss"] = losses["base_loss"] + structure["continuity_weight"] * continuity
         if diagnostics:
             with torch.no_grad():
                 correct = logits.argmax(-1) == labels
@@ -256,17 +298,24 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         return losses
 
     @torch.no_grad()
-    def sample(self, b, *, steps=16, temperature=1., generator=None, depth_hints=None, fixed_capacity=None,
-               capacity_policy=None):
-        if steps < 1 or not math.isfinite(temperature) or temperature <= 0:
-            raise ValueError("Sampling requires positive steps and temperature.")
+    def sample(self, b, *, steps=16, temperature=1., depth_temperature=None, material_temperature=None,
+               void_temperature=None, material_temperature_schedule=None, generator=None,
+               depth_hints=None, fixed_capacity=None, capacity_policy=None):
+        if steps < 1:
+            raise ValueError("Sampling requires positive steps.")
+        if material_temperature_schedule is not None and material_temperature is not None:
+            raise ValueError("Choose either a fixed material temperature or a schedule.")
+        depth_temperature, material_temperature, void_temperature = sampling_temperatures(
+            temperature, depth_temperature, material_temperature, void_temperature)
+        temperatures = (material_temperatures(steps, material_temperature_schedule)
+                        if material_temperature_schedule is not None else [material_temperature] * steps)
         c = self.conditions(b)
         lengths, anchor_fraction = c[-2:]
         remaining = b["budget"].clone()
         bins = torch.arange(lengths.size(-1), device=remaining.device)
         hints = []
         for j in range(lengths.size(1)):
-            logits = lengths[:, j].float() / temperature
+            logits = lengths[:, j].float() / depth_temperature
             probs = logits.masked_fill(bins > remaining[:, None], -torch.inf).softmax(-1)
             draw = torch.multinomial(probs, 1, generator=generator).squeeze(1)
             draw = draw * b["gap_open"][:, j]
@@ -298,11 +347,15 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         if bool(valid.any()):
             x.masked_fill_(valid, self.mask_id)
             partition, blocks = self._partition(b, width, generator)
-            for step in range(steps):
+            for step, material_temperature in enumerate(temperatures):
                 t = torch.full((shape[0],), 1 - step / steps, device=x.device)
                 final = step == steps - 1
                 logits = self.denoise(x, capacity, hints, t, c).reshape(-1, width, self.num_materials)
-                endpoint = self._sample_endpoint(logits, flat_capacity, final=final, temperature=temperature,
+                endpoint_temperature = material_temperature
+                if void_temperature != material_temperature:
+                    logits = split_endpoint_logits(logits, material_temperature, void_temperature)
+                    endpoint_temperature = 1.
+                endpoint = self._sample_endpoint(logits, flat_capacity, final=final, temperature=endpoint_temperature,
                                                  top_k=0, deterministic=False, generator=generator).reshape(shape)
                 if final:
                     x = torch.where(valid, endpoint, self.void_id)

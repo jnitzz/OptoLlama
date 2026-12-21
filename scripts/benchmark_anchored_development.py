@@ -31,10 +31,14 @@ def prepare(output):
     print(f"Froze {len(suite['briefs'])} briefs in {dest}", flush=True)
 
 
-def sample_source(recipe, brief, model, args, batch, *, depth_hints=None, fixed_capacity=None, capacity_policy=None):
+def sample_source(recipe, brief, model, args, batch, *, depth_hints=None, fixed_capacity=None, capacity_policy=None,
+                  depth_temperature=None, material_temperature=None, void_temperature=None):
     rng = torch.Generator(device=args.device).manual_seed(brief["seed"])
     start = perf_counter()
     result = model.sample(batch, steps=args.steps, temperature=args.temperature, generator=rng,
+                          depth_temperature=depth_temperature, material_temperature=material_temperature,
+                          void_temperature=void_temperature,
+                          material_temperature_schedule=getattr(args, "material_temperature_schedule", None),
                           depth_hints=depth_hints, fixed_capacity=fixed_capacity, capacity_policy=capacity_policy)
     arrays = {k: v.cpu() for k, v in result.items() if k != "anchor_nm"}
     outputs = [from_field(recipe, f.tolist()) for f in arrays["fields"]]

@@ -244,3 +244,107 @@ srun -p gpu --constraint=H200 --nodes=1 --ntasks=1 --gres=gpu:1 \
 Use a different output directory and `--steps 32` for the longer trajectory.
 The benchmark uses eight proposals and a 32-call optical budget per brief and
 temperature. Use the same temperature list to resume an interrupted sweep.
+
+### Separate sampling temperatures
+
+For `scripts.anchored_design sample` and `benchmark`, `--temperature` is the
+shared default (0.5). Override it with:
+
+- `--depth-temperature`: initial categorical gap-length hints.
+- `--void-temperature`: probability of VOID versus any material during denoising
+  and the final contiguous-prefix decision. Defaults to the material temperature
+  for compatibility with earlier two-temperature runs.
+- `--material-temperature`: material identity conditional on occupancy.
+
+The sampler computes the VOID probability from the joint material and VOID
+logits at the VOID temperature. It redistributes the occupied probability among
+materials at the material temperature. Thus, for fixed logits, changing only
+material temperature preserves occupancy odds. The resulting material choices
+can affect later logits, so final thickness is not fixed. Equal material and
+VOID temperatures use the original sampling path. No checkpoint conversion is needed.
+
+For the 48-brief benchmark, specify depth and material temperatures together
+instead of `--temperatures`, optionally adding the VOID override. Use a separate
+output directory per setting; the protocol records the overrides.
+For example, from the repository root with the default data path:
+
+```bash
+out=data/output_ANCHORED_DEPTH_FIELD_04
+python -u -m scripts.benchmark_anchored_temperatures \
+  --checkpoint "$out/epoch-0001.pt" --out "$out/benchmark-e01-s16-d1-v1-m0.5" \
+  --steps 16 --depth-temperature 1.0 --void-temperature 1.0 --material-temperature 0.5 \
+  --workers 4 --device cuda
+```
+
+For staged material sampling, replace `--material-temperature` with
+`--material-temperature-schedule` in inference or benchmarking. Each value
+covers an equal fraction of denoising time, with phase boundaries rounded
+up to whole steps. Specify one to as many positive finite values as steps.
+The benchmark requires explicit depth and VOID temperatures, which stay
+constant. It records both the phases and the temperature used on every step.
+For example, use four steps each at 1.0, 0.75, 0.5 and 0.15:
+
+```bash
+out=data/output_ANCHORED_DEPTH_FIELD_04
+python -u -m scripts.benchmark_anchored_temperatures \
+  --checkpoint "$out/epoch-0001.pt" --out "$out/benchmark-e01-s16-material-schedule" \
+  --steps 16 --depth-temperature 1.0 --void-temperature 1.0 \
+  --material-temperature-schedule 1.0 0.75 0.5 0.15 --workers 4 --device cuda
+```
+
+## Anchored 05: structural training from Anchored 04 E1
+
+This is a continuation, not a weights-only restart. Use the completed
+`output_ANCHORED_DEPTH_FIELD_04/epoch-0001.pt` and the same finalized
+`anchored_design_5m_v4` shards. The fork checks the parent configuration,
+epoch, sample count, batch size, device type and dataset identity. It retains
+AdamW, the 50M-sample LR horizon, RNG state and E1 history, records the parent
+hash, and starts E2 in a separate directory. E1 is not an Anchored 05 result.
+
+- The auxiliary continuity loss is the mean of same-material and boundary
+  binary cross-entropies (only classes present). Agreement is the dot product
+  of adjacent conditional material distributions. No pairs cross gaps or
+  include VOID or padding. Weight: 0.1. Compare validation `base_loss`, not
+  total `loss`, with 04; validation still uses ordinary block masks.
+- Training retains the block masks. The 65/15/10/10 mixture requests no
+  extra edit, a one-bin island, a 2-3 bin fragment, or a 1-4 bin interface
+  shift per example. Edits require a legal visible site, stay within one gap
+  and preserve at least one bin on both sides. They are disabled above noise
+  time 0.8 and taper linearly to zero below 1/16. The separate defect RNG is
+  checkpointed. These are training perturbations, not inference-time repairs.
+
+From the HPC repo root, submit one H200 job for E2:
+
+```bash
+mkdir -p logs
+sbatch jobscripts/train_anchored_depth_field_05.sh fork 2
+```
+
+If interrupted after a progress save, use `resume 2` instead of `fork 2`.
+After E2 completes, submit `sbatch jobscripts/train_anchored_depth_field_05.sh resume 3`
+for E3. Stop epochs are absolute, up to 10. Only one active writer per
+output directory. Progress saves every 1,000 updates and at epoch boundaries.
+
+### Direct MC8 evaluation
+
+Use the original frozen suite, not a regenerated one. Once E2 is complete:
+
+```bash
+base="${OPTOLLAMA_DATA_PATH:-$PWD/data}"
+out="$base/output_ANCHORED_DEPTH_FIELD_05"
+srun -p gpu --nodes=1 --ntasks=1 --gres=gpu:1 --mem=32G --cpus-per-task=4 --cpu-bind=none \
+  "$HOME/.venv/optollama/bin/python" -u -m scripts.benchmark_anchored_temperatures \
+  --suite-dir "$base/anchored_development_v1" --checkpoint "$out/epoch-0002.pt" \
+  --out "$out/e02-raw" --raw-only --device cuda --workers 4 --steps 16 \
+  --depth-temperature 1 --void-temperature 1 --material-temperature-schedule 1 .75 .5 .15
+```
+
+Raw mode scores all eight draws per brief (384 exact TMM calls across 48
+briefs), with no bare-stack fallback, geometric cleanup or thickness tuning.
+Optical passes ignore fabrication limits. Valid nonempty passes require the
+same draw to meet both sets of requirements. The corresponding MAE is only
+over briefs with a valid nonempty draw; check coverage alongside it. Each
+brief records every design, spectrum, goal check and geometry flag.
+Remove `--raw-only` and switch to a new output directory for the original
+32-call cleanup/refinement benchmark. Compare both modes against 04 at the
+same epoch and sampling settings.

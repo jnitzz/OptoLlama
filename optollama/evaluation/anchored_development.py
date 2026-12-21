@@ -244,6 +244,19 @@ def physics_starts(recipe, brief, count):
     return list(_book(recipe, brief["centre_nm"], brief["seed"], count=count))
 
 
+def score_design(recipe, design):
+    """One exact TMM evaluation, without modifying or judging fabrication geometry."""
+    stack = physical_stack(recipe, design)
+    optics = recipe.optics(stack)
+    score, goals = recipe.score(stack, optics)
+    margins = sum(g["error"] for g in goals if g["violated"])
+    passed = not any(g["violated"] for g in goals)
+    target = float(np.mean([g["error"] for g in goals if g["mode"] == "target"]))
+    return dict(rank=(not passed, margins, target), passed=passed, target_mae=target,
+                weighted_error=score, goals=goals, design=design, rat=optics.rat.tolist(),
+                layers=sum(map(len, design)), total_nm=sum(nm for g in design for _, nm in g))
+
+
 def refine_starts(recipe, designs, min_nm, max_layers, budget, *, clock=perf_counter):
     """Shared first-pass ranking and fixed-topology continuous coordinate refinement.
 
@@ -267,18 +280,10 @@ def refine_starts(recipe, designs, min_nm, max_layers, budget, *, clock=perf_cou
             raise RuntimeError("TMM budget exceeded")
         if not valid_gaps(recipe, design, min_nm, max_layers):
             raise ValueError("Refiner attempted a fabrication-inadmissible design.")
-        stack = physical_stack(recipe, design)
         calls += 1
-        optics = recipe.optics(stack)
-        score, goals = recipe.score(stack, optics)
-        margins = sum(g["error"] for g in goals if g["violated"])
-        passed = not any(g["violated"] for g in goals)
-        target = float(np.mean([g["error"] for g in goals if g["mode"] == "target"]))
-        result = dict(rank=(not passed, margins, target), passed=passed, target_mae=target,
-                      weighted_error=score, goals=goals, design=design, rat=optics.rat.tolist(),
-                      layers=sum(map(len, design)), total_nm=sum(nm for g in design for _, nm in g))
+        result = score_design(recipe, design)
         evaluations[design] = result
-        if passed and first_pass is None:
+        if result["passed"] and first_pass is None:
             first_pass = dict(calls=calls, seconds=clock() - start)
         return result
 

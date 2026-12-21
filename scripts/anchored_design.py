@@ -21,7 +21,7 @@ from optollama.data.anchored_design import DZ_NM, Goal, batch_conditions, load_r
 from optollama.data.anchored_design_pilot import pilot_example
 from optollama.data.anchored_design_shards import ShardedDesignData
 from optollama.data.solar_coating_shards import write_json_atomic
-from optollama.model.anchored_depth_field_dfm import AnchoredDepthFieldDFM
+from optollama.model.anchored_depth_field_dfm import AnchoredDepthFieldDFM, material_temperatures, sampling_temperatures
 from optollama.model.open_vocab_depth_field import OpenVocabularyDepthFieldConfig
 from optollama.model.open_vocab_depth_field_dfm import DiscreteFlowConfig
 
@@ -35,9 +35,9 @@ def build(conf):
     if model.depth_bins < 8 or model.depth_bins > 2000:
         raise ValueError("Set model.depth_bins between 8 and 2000 for the 5 nm editable grid.")
     randomized = conf.get("fork_arm") == "anchored-02" or conf.get("training", {}).get("from_scratch", False)
-    settings = conf["allocation_training"] if randomized else None
+    settings = conf["allocation_training"] if randomized or "structural_training" in conf else None
     return AnchoredDepthFieldDFM(model, DiscreteFlowConfig.from_dict(conf["flow"]), conf["revision"],
-                                conf.get("context_tokens", 12), settings)
+                                conf.get("context_tokens", 12), settings, conf.get("structural_training"))
 
 
 def pilot(conf, split, index):
@@ -94,6 +94,16 @@ def sampling_steps(conf, override):
     return conf.get("sampling", {}).get("steps", 16) if override is None else override
 
 
+def check_structural_source(state, conf):
+    """Only the structural objective and fork metadata may differ from the parent."""
+    expected = conf.copy()
+    epoch = expected.pop("structural_training")["source_epoch"]
+    expected["training"] = dict(expected["training"], from_scratch=True)
+    if (state["config"] != expected or state["epoch"] != epoch or state["batch_index"] != 0
+            or state["samples_seen"] != epoch * conf["pilot"]["train_examples"]):
+        raise ValueError(f"Expected a completed matching parent epoch {epoch} with the original training schedule.")
+
+
 def train(args):
     conf = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     arm = getattr(args, "fork_arm", None)
@@ -101,7 +111,21 @@ def train(args):
     expect_step = getattr(args, "expect_source_step", None)
     training = conf.get("training", {})
     scratch = training.get("from_scratch", False)
-    if scratch:
+    structure = conf.get("structural_training")
+    fork = getattr(args, "fork_from", None)
+    scheduled = scratch or structure is not None
+    if fork and structure is None:
+        raise ValueError("--fork-from requires a structural training config.")
+    if structure is not None:
+        if (scratch or arm or source or expect_step is not None or bool(fork) == bool(args.resume)
+                or "fork_arm" in conf):
+            raise ValueError("Structural training requires exactly one of --fork-from or --resume.")
+        if not structure["source_epoch"] < args.epochs <= training["epochs"]:
+            raise ValueError("Choose a stop epoch after the fork within the original schedule.")
+        if fork and (args.out.resolve() == fork.resolve().parent or
+                     (args.out.exists() and any(args.out.iterdir()))):
+            raise ValueError("Fork into a separate empty output directory.")
+    elif scratch:
         if arm or source or expect_step is not None or "fork_arm" in conf:
             raise ValueError("Fresh training does not accept a fork or source weights. Use --resume only for this run.")
         if args.epochs > training["epochs"]:
@@ -120,7 +144,7 @@ def train(args):
     if p.get("require_shards", False) and data_path is None:
         raise ValueError("This configuration requires --data pointing to finalized training shards.")
     dataset = ShardedDesignData(data_path, conf, args.batch_size, args.device) if data_path else None
-    if scratch and dataset and dataset.manifest["rows"] != {"train": p["train_examples"], "val": p["val_examples"]}:
+    if scheduled and dataset and dataset.manifest["rows"] != {"train": p["train_examples"], "val": p["val_examples"]}:
         raise ValueError("Shard row counts do not match the configured training and validation sizes.")
     dataset_id = dataset.id if dataset else None
     device_type = torch.device(args.device).type
@@ -143,11 +167,15 @@ def train(args):
     gen = torch.Generator(device=args.device).manual_seed(p["seed"] + 41)
     allocation_gen = (torch.Generator(device=args.device).manual_seed(p["seed"] + 59)
                       if model.allocation_training is not None else None)
-    diagnostics = bool(arm or scratch)
+    defect_gen = (torch.Generator(device=args.device).manual_seed(p["seed"] + 73)
+                  if structure is not None else None)
+    diagnostics = bool(arm or scheduled)
     step, epoch, batch_index, history = 0, 0, 0, []
     lineage, samples_seen = None, 0
     train_bins = dict.fromkeys(BIN_METRICS, 0)
     totals = {"loss": 0., "material_loss": 0., "length_loss": 0., "anchor_loss": 0.}
+    if structure is not None:
+        totals.update(base_loss=0., continuity_loss=0.)
     if source:
         state, digest = checkpoint_identity(source)
         if expect_step is not None and state["step"] != expect_step:
@@ -158,9 +186,13 @@ def train(args):
         lineage = dict(step=state["step"], sha256=digest)
         print(f"Fresh optimizer for {arm}; initialized from step {state['step']:,}, sha256={digest}", flush=True)
         del state
-    if args.resume:
-        state = read_checkpoint(args.resume)
-        if (state["config"] != conf or state["batch_size"] != args.batch_size or state["device_type"] != device_type
+    if args.resume or fork:
+        if fork:
+            state, digest = checkpoint_identity(fork)
+            check_structural_source(state, conf)
+        else:
+            state = read_checkpoint(args.resume)
+        if ((not fork and state["config"] != conf) or state["batch_size"] != args.batch_size or state["device_type"] != device_type
                 or state.get("dataset_id") != dataset_id):
             raise ValueError("Resume requires the original config, batch size, device type, and dataset manifest.")
         model.load_state_dict(state["model"])
@@ -170,13 +202,19 @@ def train(args):
         if state["cuda_rng"] is not None:
             torch.cuda.set_rng_state(state["cuda_rng"], args.device)
         step, epoch, batch_index = state["step"], state["epoch"], state["batch_index"]
-        history, totals = state["history"], state["totals"]
+        history = state["history"]
+        totals.update(state["totals"])
         lineage, samples_seen = state.get("lineage"), state.get("samples_seen", 0)
         train_bins = state.get("train_bins", train_bins)
         if allocation_gen is not None:
             allocation_gen.set_state(state["allocation_generator"])
+        if fork:
+            lineage = dict(step=step, epoch=epoch, samples_seen=samples_seen, sha256=digest)
+            print(f"Restored parent optimizer and RNGs at {lineage}", flush=True)
+        elif defect_gen is not None:
+            defect_gen.set_state(state["defect_generator"])
         del state
-        if training.get("save_epochs") and epoch and not batch_index:
+        if not fork and training.get("save_epochs") and epoch and not batch_index:
             preserve_epoch(args.resume, epoch)
 
     def save():
@@ -185,6 +223,7 @@ def train(args):
                         dataset_id=dataset_id, device_type=device_type, generator=gen.get_state(), torch_rng=torch.get_rng_state(),
                         lineage=lineage, samples_seen=samples_seen, train_bins=train_bins,
                         allocation_generator=allocation_gen.get_state() if allocation_gen is not None else None,
+                        **({"defect_generator": defect_gen.get_state()} if defect_gen is not None else {}),
                         cuda_rng=torch.cuda.get_rng_state(args.device) if device_type == "cuda" else None))
         write_json_atomic(args.out / "history.json", history)
 
@@ -208,7 +247,7 @@ def train(args):
 
     def loss(b, rng):
         with torch.autocast(device_type, dtype=torch.bfloat16, enabled=bf16):
-            return model.training_loss(b, generator=rng, allocation_generator=allocation_gen,
+            return model.training_loss(b, generator=rng, allocation_generator=allocation_gen, defect_generator=defect_gen,
                                        length_weight=p["length_weight"], anchor_weight=p["anchor_weight"], diagnostics=diagnostics)
 
     def accuracies(metrics):
@@ -222,7 +261,7 @@ def train(args):
             break
         model.train()
         for b, count in batches("train", epoch, batch_index):
-            if scratch:
+            if scheduled:
                 optimizer.param_groups[0]["lr"] = sample_lr(training, p["learning_rate"], samples_seen, counts["train"])
             optimizer.zero_grad(set_to_none=True)
             losses = loss(b, gen)
@@ -243,7 +282,7 @@ def train(args):
             if step % log_every == 0:
                 print(f"Epoch {epoch + 1}/{args.epochs} batch {batch_index}/{num_batches} step={step} "
                       + " ".join(f"{name}={value / batch_index:.5f}" for name, value in totals.items())
-                      + (f" lr={optimizer.param_groups[0]['lr']:.4g}" if scratch else "")
+                      + (f" lr={optimizer.param_groups[0]['lr']:.4g}" if scheduled else "")
                       + (f" samples={samples_seen:,} {accuracies(train_bins)}" if diagnostics else ""), flush=True)
             if max_steps is not None and step >= max_steps:
                 break
@@ -267,7 +306,7 @@ def train(args):
             history[-1].update(samples_seen=samples_seen, train_bins=train_bins, val_bins=val_bins)
             history[-1]["train"].update(accuracies(train_bins))
             history[-1]["val"].update(accuracies(val_bins))
-        if scratch:
+        if scheduled:
             history[-1]["lr"] = optimizer.param_groups[0]["lr"]
         print(history[-1], flush=True)
         epoch, batch_index = epoch + 1, 0
@@ -276,7 +315,7 @@ def train(args):
         save()
         if training.get("save_epochs"):
             preserve_epoch(output, epoch)
-    if not scratch or batch_index or not output.exists():
+    if not scheduled or batch_index or not output.exists():
         save()
     print(f"Saved {output} (epoch={epoch}, step={step}, next_batch={batch_index})", flush=True)
 
@@ -289,7 +328,11 @@ def infer(model, recipe, args, *, seed, spectra=True):
     batch = batch_conditions([recipe] * args.mc, model.max_candidates, args.device)
     gen = torch.Generator(device=args.device).manual_seed(seed)
     start = perf_counter()
-    result = model.sample(batch, steps=args.steps, temperature=args.temperature, generator=gen)
+    result = model.sample(batch, steps=args.steps, temperature=args.temperature, generator=gen,
+                          depth_temperature=getattr(args, "depth_temperature", None),
+                          material_temperature=getattr(args, "material_temperature", None),
+                          material_temperature_schedule=getattr(args, "material_temperature_schedule", None),
+                          void_temperature=getattr(args, "void_temperature", None))
     output = {k: v.cpu().numpy() for k, v in result.items()}
     sample_secs = perf_counter() - start
     start = perf_counter()
@@ -317,6 +360,8 @@ def infer(model, recipe, args, *, seed, spectra=True):
 
 
 def evaluate(args):
+    depth, material, void = sampling_temperatures(args.temperature, args.depth_temperature, args.material_temperature,
+                                                  args.void_temperature)
     state = read_checkpoint(args.checkpoint)
     conf = state["config"]
     args.steps = sampling_steps(conf, args.steps)
@@ -355,7 +400,15 @@ def evaluate(args):
         report = dict(examples=len(rows), groups={k: dict(n=len(v), full_grid_rat_mae=float(np.mean(v))) for k, v in groups.items()},
                       counterfactual_absorber_floor=pair, rows=rows)
         print(report["groups"], flush=True)
-    report.update(checkpoint=str(args.checkpoint), checkpoint_step=state["step"], steps=args.steps, mc=args.mc, temperature=args.temperature)
+    report.update(checkpoint=str(args.checkpoint), checkpoint_step=state["step"], steps=args.steps, mc=args.mc,
+                  depth_temperature=depth, void_temperature=void)
+    if args.material_temperature_schedule is not None:
+        report.update(material_temperature_schedule=args.material_temperature_schedule,
+                      material_temperatures=material_temperatures(args.steps, args.material_temperature_schedule))
+    else:
+        report["material_temperature"] = material
+    if args.material_temperature_schedule is None and depth == material == void:
+        report["temperature"] = depth
     args.out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(args.out, report)
     print(f"Saved {args.out}", flush=True)
@@ -368,6 +421,7 @@ def main():
     t.add_argument("--config", type=Path, default=Path("configs/anchored_depth_field_pilot.yaml"))
     restart = t.add_mutually_exclusive_group()
     restart.add_argument("--resume", type=Path)
+    restart.add_argument("--fork-from", type=Path, help="Continue a complete parent epoch with optimizer and RNGs.")
     restart.add_argument("--init-weights", type=Path, help="Start a fork from weights only, with fresh optimizer and counters.")
     t.add_argument("--fork-arm", choices=FORK_ARMS)
     t.add_argument("--expect-source-step", type=int)
@@ -385,7 +439,13 @@ def main():
         p.add_argument("--checkpoint", type=Path, required=True)
         p.add_argument("--steps", type=int, help="Override the checkpoint sampling steps (legacy default 16).")
         p.add_argument("--mc", type=int, default=4)
-        p.add_argument("--temperature", type=float, default=.5)
+        p.add_argument("--temperature", type=float, default=.5, help="Shared sampling temperature.")
+        p.add_argument("--depth-temperature", type=float, help="Override the initial gap-length temperature.")
+        material = p.add_mutually_exclusive_group()
+        material.add_argument("--material-temperature", type=float, help="Override the material identity temperature.")
+        material.add_argument("--material-temperature-schedule", type=float, nargs="+",
+                              help="Material temperatures in equal phases, from first step to last.")
+        p.add_argument("--void-temperature", type=float, help="Occupancy temperature (defaults to material temperature).")
         p.add_argument("--seed", type=int, default=42)
     for p in (t, s, b):
         p.add_argument("--out", type=Path, required=True)

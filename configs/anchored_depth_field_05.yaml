@@ -1,0 +1,68 @@
+# Anchored 05: continue 04 E1 on the same shards, optimizer and sample LR clock.
+model:
+  spectrum_shape: [2, 64]
+  depth_bins: 2000
+  depth_patch_size: 4
+  max_candidates: 24
+  d_model: 640
+  n_blocks: 12
+  n_heads: 10
+  ffn_multiplier: 4.0
+  spectrum_encoder_blocks: 3
+  spectrum_encoder_heads: 10
+  query_spectrum: true
+  candidate_cross_attention: true
+  fp32_attention: true
+flow:
+  SOURCE_MODE: block
+  SOURCE_MASK_PROB: 1.0
+  SOURCE_VOID_PROB: 0.0
+  SOURCE_MATERIAL_PROB: 0.0
+  BLOCK_RANGES: [[8, 16], [16, 64], [64, 128]]
+  BLOCK_SCALE_PROBS: [0.3333333333, 0.3333333333, 0.3333333334]
+revision:
+  SLACK_BINS: 64
+  HINT_JITTER_BINS: 32
+context_tokens: 24
+allocation_training:
+  capacity_mix: [0.25, 0.50, 0.25]  # nominal, uneven slack, broad slack; per example
+  hint_mix: [0.50, 0.25, 0.25]      # mild, wide, missing; per open gap
+sampling:
+  steps: 32
+training:
+  from_scratch: false
+  bf16: true
+  epochs: 10
+  save_epochs: true
+  warmup_samples: 250000
+  start_lr: 0.000001
+  end_lr: 0.000006
+pilot:
+  seed: 803
+  wavelength_points: 64
+  train_examples: 5000000
+  val_examples: 10240
+  diverse: true
+  require_shards: true
+  learning_rate: 0.00006
+  length_weight: 0.1
+  anchor_weight: 0.1
+design_data:
+  profile: engineering-v1
+  # Each block of 20 rows is independently shuffled.
+  quota:
+    reconstruction: 7
+    partial: 5
+    protected: 4
+    improvement: 2
+    absorption: 2
+  # 300-2000 nm for engineering tasks. Reconstruction retains the 10 um range.
+  budgets_bins: [60, 90, 128, 160, 240, 400]
+structural_training:
+  source_epoch: 1
+  continuity_weight: 0.1
+  # Per example, in the eligible part of the trajectory. No legal site => MASK only.
+  corruption_mix: [0.65, 0.15, 0.10, 0.10]  # MASK only, one-bin island, fragment, interface shift
+  fragment_width_bins: [2, 3]
+  shift_width_bins: [1, 4]
+  max_noise_time: 0.8  # time 1 = all MASK; taper to zero defect probability near time 0

@@ -1,3 +1,4 @@
+from argparse import Namespace
 from pathlib import Path
 
 import numpy as np
@@ -8,7 +9,7 @@ import yaml
 from optollama.data.anchored_design_briefs import COATINGS, TASKS, design_example, task_name
 from optollama.data.anchored_design_shards import ShardedDesignData, build_task, finalize, make_plan
 from optollama.data.solar_coating_shards import family_split
-from scripts.anchored_design import build
+from scripts.anchored_design import build, read_checkpoint, train
 
 
 @pytest.fixture
@@ -76,3 +77,51 @@ def test_engineering_shard_round_trip(tmp_path, brief_plan):
     loss = model.training_loss(b)["loss"]
     assert torch.isfinite(loss)
     loss.backward()
+
+
+def test_anchored_05_sharded_fork_and_resume(tmp_path, brief_plan):
+    pytest.importorskip("tmm")
+    conf, plan = brief_plan
+    root = Path(__file__).resolve().parents[1]
+    full = yaml.safe_load((root / "configs/anchored_depth_field_05.yaml").read_text())
+    conf["pilot"].update(train_examples=20, val_examples=20)
+    conf["training"] = dict(full["training"], from_scratch=True, bf16=False, warmup_samples=4)
+    for k in (0, 1):
+        build_task(tmp_path, k, 1)
+    finalize(tmp_path)
+    cfg = tmp_path / "model.yaml"
+    cfg.write_text(yaml.safe_dump(conf))
+    args = dict(config=cfg, data=tmp_path, device="cpu", batch_size=4, save_every=2,
+                max_steps=None, resume=None, epochs=1, out=tmp_path / "parent")
+    train(Namespace(**args))
+    parent = args["out"] / "epoch-0001.pt"
+    original = parent.read_bytes()
+    conf["training"]["from_scratch"] = False
+    conf["structural_training"] = full["structural_training"]
+    cfg.write_text(yaml.safe_dump(conf))
+    args.update(fork_from=parent, epochs=2)
+    with pytest.raises(ValueError, match="separate empty"):
+        train(Namespace(**args))
+    train(Namespace(**(args | dict(out=tmp_path / "direct"))))
+    args.update(out=tmp_path / "split", max_steps=7)
+    train(Namespace(**args))
+    progress = args["out"] / "progress.pt"
+    mid = read_checkpoint(progress)
+    assert mid["step"] == 7 and mid["batch_index"] == 2 and mid["samples_seen"] == 28
+    assert mid["lineage"]["step"] == 5 and mid["lineage"]["epoch"] == 1
+    assert max(v["step"].item() for v in mid["optimizer"]["state"].values()) == 7
+    train(Namespace(**(args | dict(fork_from=None, resume=progress, max_steps=None))))
+    a = read_checkpoint(args["out"] / "epoch-0002.pt")
+    b = read_checkpoint(tmp_path / "direct" / "progress.pt")
+    assert parent.read_bytes() == original and a["history"] == b["history"]
+    assert a["history"][1]["train"]["continuity_loss"] > 0
+    val = a["history"][1]["val"]
+    assert val["loss"] == pytest.approx(val["base_loss"] + .1 * val["continuity_loss"])
+    assert all(torch.equal(value, b["model"][name]) for name, value in a["model"].items())
+    assert torch.equal(a["defect_generator"], b["defect_generator"])
+    model = build(a["config"]).eval()
+    model.load_state_dict(a["model"])
+    data = ShardedDesignData(tmp_path, conf, 4, "cpu")
+    batch, _ = next(data.batches("val", 0))
+    draw = model.sample(batch, steps=4, material_temperature_schedule=[1., .75, .5, .15])
+    assert not (draw["fields"] >= model.max_candidates).any()
