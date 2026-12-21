@@ -1,0 +1,48 @@
+EXPERIMENT:
+  SEED: 3
+  METHOD: masked
+  RUN: tiny
+PATHS:
+  DATA_PATH: data
+  MATERIALS_PATH: ${PATHS.DATA_PATH}/materials
+  TOKENS_PATH: ${PATHS.DATA_PATH}/realistic_10um_20M_train/tokens.json
+  TRAIN: ${PATHS.DATA_PATH}/realistic_10um_20M_train/00
+  TEST: ${PATHS.DATA_PATH}/realistic_10um_20M_test
+  OUTPUT_PATH: runs/stage1/${EXPERIMENT.RUN}-${EXPERIMENT.METHOD}-s${EXPERIMENT.SEED}
+DATA_LOADING:
+  TOY: true
+  NUM_SAMPLES_TRAIN: 16
+  NUM_SAMPLES_TEST: 4
+  TRAIN_BATCH_SIZE: 8
+  TEST_BATCH_SIZE: 4
+SPECTRAL_GRID:
+  WAVELENGTH_MIN: 300
+  WAVELENGTH_MAX: 1700
+  WAVELENGTH_STEPS: 20
+DEPTH_FIELD:
+  DZ_NM: 5
+  MAX_THICKNESS_NM: 80
+  MODEL:
+    model_type: optollama_depth_windowed_v3
+    d_model: 32
+    n_blocks: 2
+    n_heads: 4
+    spectrum_encoder_heads: 4
+    spectrum_encoder_blocks: 1
+    timesteps: 8
+OPTIMIZATION:
+  DEVICE: cpu
+  THREADS: 2
+  BF16: false
+  STEPS: 8
+  ACCUMULATE: 1
+  LEARNING_RATE: 0.003
+  MIN_LR: 0.0003
+  WARMUP: 2
+  WEIGHT_DECAY: 0.01
+  CLIP: 1.0
+  VALIDATE: 4
+  CHECKPOINT: 4
+  LOG: 2
+  HOURS: 0
+  RESERVE_SECONDS: 0

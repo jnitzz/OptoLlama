@@ -1,0 +1,32 @@
+EXPERIMENT:
+  RUN: calibration
+DATA_LOADING:
+  TOY: false
+  NUM_SAMPLES_TRAIN: 1000000
+  NUM_SAMPLES_TEST: 256
+  TRAIN_BATCH_SIZE: 8
+  TEST_BATCH_SIZE: 8
+SPECTRAL_GRID:
+  WAVELENGTH_STEPS: 5
+DEPTH_FIELD:
+  MAX_THICKNESS_NM: 10000
+  MODEL:
+    d_model: 384
+    n_blocks: 6
+    n_heads: 6
+    spectrum_encoder_heads: 6
+    spectrum_encoder_blocks: 2
+    timesteps: 200
+OPTIMIZATION:
+  DEVICE: cuda
+  BF16: true
+  THREADS: 4
+  ACCUMULATE: 8
+  LEARNING_RATE: 0.0001
+  MIN_LR: 0.00001
+  WARMUP: 500
+  STEPS: null
+  VALIDATE: 1000
+  CHECKPOINT: 1000
+  LOG: 50
+  RESERVE_SECONDS: 900

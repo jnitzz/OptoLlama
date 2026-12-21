@@ -1,0 +1,14 @@
+name: smoke
+held_out: 2
+steps: 4
+budgets: [1, 5, 10]
+batch: 5
+tmm_batch: 2
+roi: [400, 750]
+sigma_nm: [1, 2]
+draws: 1
+constraints: {max_mae: 0.1, max_layers: 100, max_nm: 10000}
+targets:
+  bandstop:
+    csv: target_R_G_realistic.csv
+    constraints: {min_R: [550, 595, 0.6], min_T: [800, 1100, 0.8]}

@@ -1,0 +1,32 @@
+name: benchmark
+held_out: 64
+steps: 32
+budgets: [1, 5, 10]
+batch: 5
+tmm_batch: 2
+roi: [400, 750]
+sigma_nm: [1, 2, 5]
+draws: 4
+constraints:
+  max_mae: 0.1
+  min_layer_nm: 10
+  max_nm: 10000
+  max_layers: 100
+  max_robust_mae: 0.15
+targets:
+  bandstop:
+    csv: target_R_G_realistic.csv
+    constraints: {min_R: [550, 595, 0.6], min_T: [800, 1100, 0.8]}
+  pv_colour:
+    csv: multicolor_realistic/target_R_block_orange_realistic.csv
+    constraints: {min_T: [750, 1050, 0.8]}
+  morpho_inspired:
+    csv: multicolor_realistic/target_R_peak_blue_realistic.csv
+    constraints: {min_R: [435, 475, 0.35]}
+  plant:
+    csv: plants_realistic/target_T_G_realistic.csv
+  infrared:
+    csv: target_R_1300_1700_T_rest_realistic.csv
+    constraints: {min_R: [1350, 1650, 0.8]}
+  dual_band:
+    csv: target_R_BR_realistic.csv

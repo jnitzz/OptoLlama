@@ -11,6 +11,8 @@
 
 OptoLlama is a transformer AI-model enabling the inverse design of thin-film material stacks. Given an reflectance-absorptance-transmittance input spectrum (RAT), OptoLlama is able to propose a corresponding stack of materials and their layer thickness producing the "prompted" characteristics.
 
+For the matched depth-grid experiment, see the [Stage 1 README](docs/stage1/README.md) and [manual single-GPU handover](docs/stage1/HPC.md).
+
 ## Installation
 
 We heavily recommend installing the `OptoLlama` package in a dedicated `Python3.11+` virtual environment as follows:
