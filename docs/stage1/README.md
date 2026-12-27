@@ -1,6 +1,6 @@
 # Stage 1 · Conditional design on the 5 nm grid
 
-Run from the repository root in an environment with the [project dependencies](../../pyproject.toml) and pytest. [Study design, checks and limitations](DESIGN.md) · [Manual HPC handover](HPC.md).
+Run from the repository root in an environment with the [project dependencies](../../pyproject.toml) and pytest. [Study design, checks and limitations](DESIGN.md) · [Manual HPC handover](HPC.md) · [5M training pair, seed 3](5M.md).
 
 Training loads [base.yaml](../../configs/stage1/base.yaml), the selected profile and repeated dotted `--set` overrides. The optional positional method overrides `EXPERIMENT.METHOD`. The two options are `masked` and `uniform`.
 

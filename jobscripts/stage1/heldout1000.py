@@ -12,7 +12,7 @@
 
 Use python jobscripts/stage1/heldout1000.py --check RUN to check the split on CPU.
 Use RUN --steps 4 8 16 64 to complement a completed 32-step evaluation.
-The fixed row list requires the original training and validation manifests.
+The 1M and 5M pilots have separate audited manifests and target lists.
 """
 
 import argparse
@@ -20,12 +20,11 @@ import csv
 import hashlib
 import json
 import os
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 
-for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
-    os.environ[var] = "4"
+os.environ.update(OMP_NUM_THREADS="4", MKL_NUM_THREADS="4", OPENBLAS_NUM_THREADS="4")
 sys.path.insert(0, str(Path.cwd()))
 
 import torch
@@ -48,13 +47,26 @@ SLICE = "24b8d1e138ac971fd094b68d6e69308b261a0b611924fcf19f93c879dd99e829"
 
 
 def held_out(grid, settings, *, progress=True):
-    x, y = grid.subset("TEST", STOP - START, START)
+    """Return original row names in the audited order for either pilot."""
+    if grid.cfg["NUM_SAMPLES_TRAIN"] == 5_000_000:
+        from scripts.stage1_5m import SPLIT, split_rows
+
+        # Derived shard stores targets in sampling order after 256 validation rows.
+        _, rows = split_rows(ROWS)
+        x, y = grid.subset("TEST", len(rows), 256)
+        indices = range(len(rows))
+        expected = SPLIT["benchmark_sha256"]
+    else:
+        rows = ROWS
+        x, y = grid.subset("TEST", STOP - START, START)
+        indices = [i - START for i in rows]
+        expected = SLICE
     inputs = grid.manifest["TEST"]
-    if len(inputs) != 1 or inputs[0][-1] != SLICE or len(ROWS) != 1000:
+    if len(inputs) != 1 or inputs[0][-1] != expected or len(rows) != 1000 or settings["test_rows"] != rows:
         raise ValueError("Unexpected test data or selected row count")
     started = time.monotonic()
-    for j, i in enumerate(ROWS, 1):
-        yield f"test-{i}", x[i - START].float(), y[i - START], settings["constraints"]
+    for j, (row, idx) in enumerate(zip(rows, indices), 1):
+        yield f"test-{row}", x[idx].float(), y[idx], settings["constraints"]
         if progress and (j == 10 or j % 50 == 0):
             print(f"{settings['steps']} steps: {j}/1000 targets in {time.monotonic() - started:.1f} s", flush=True)
 
@@ -112,6 +124,7 @@ def write_metrics(report, path):
 
 
 def main():
+    """Validate a checkpoint and dispatch the requested sampling budgets."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--check", action="store_true", help="Validate data and checkpoint on CPU only")
@@ -121,12 +134,22 @@ def main():
     cfg = json.loads((run / "config.json").read_text())
     meta = json.loads((run / "metadata.json").read_text())
     last = json.loads((run / "history.json").read_text())[-1]
-    if hashlib.sha256(json.dumps(meta["manifest"], sort_keys=True).encode()).hexdigest() != MANIFEST:
-        raise ValueError("Training or validation manifest differs from the audited pilot")
     if not last["complete"] or last["step"] != cfg["OPTIMIZATION"]["STEPS"] or cfg["NUM_SAMPLES_TEST"] != 256:
         raise ValueError("Expected a completed pilot with the audited validation split")
+    if cfg["NUM_SAMPLES_TRAIN"] == 5_000_000:
+        from scripts.stage1_5m import config, prepare_split, split_rows, verify_manifest
+
+        if cfg != config(cfg["EXPERIMENT"]["METHOD"]):
+            raise ValueError("Unexpected 5M pilot configuration")
+        verify_manifest(meta["manifest"])
+        prepare_split(cfg, ROWS)
+        _, rows = split_rows(ROWS)
+    else:
+        if hashlib.sha256(json.dumps(meta["manifest"], sort_keys=True).encode()).hexdigest() != MANIFEST:
+            raise ValueError("Training or validation manifest differs from the audited pilot")
+        rows = ROWS
     settings = OmegaConf.to_container(OmegaConf.load(ev.ROOT / "evaluation.yaml"), resolve=True)
-    settings.update(held_out=1000, targets={}, test_rows=ROWS)
+    settings.update(held_out=1000, targets={}, test_rows=rows)
     counts = args.steps or [settings["steps"]]
     limit = meta["model_config"]["timesteps"]
     if len(set(counts)) != len(counts) or any(not 2 <= n <= limit for n in counts):
@@ -157,7 +180,7 @@ def main():
         ev.targets = held_out
         for config, path in plan:
             report = ev.evaluate(run, config, device="cuda")
-            if [t["name"] for t in report["targets"]] != [f"test-{i}" for i in ROWS]:
+            if [t["name"] for t in report["targets"]] != [f"test-{i}" for i in rows]:
                 raise ValueError("Unexpected target order")
             write_metrics(report, path.with_suffix(".csv"))
             del report
