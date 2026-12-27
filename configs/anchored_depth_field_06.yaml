@@ -72,8 +72,9 @@ legality:
   learning_rate: 0.00001  # fixed for the fork, overrides the inherited 05 schedule
   structured_weight: 0.05
   boundary_weight: 0.05
-  minimum_bins: 4          # 20 nm per generated run
-  layer_caps: [5, 6]       # shared across all gaps; draw before checking feasibility
+  minimum_bins: [2, 3, 4, 5, 6]  # uniform 10, 15, 20, 25 or 30 nm
+  layer_caps: [3, 5, 6, 10, 16, 24, null]  # null = minimum only, across all editable gaps
+  layer_cap_probs: [0.10, 0.10, 0.10, 0.15, 0.15, 0.10, 0.30]
   max_budget_bins: 400     # larger tasks retain base, continuity and boundary losses
   batch_fraction: 0.25
   condition_dropout: 0.25

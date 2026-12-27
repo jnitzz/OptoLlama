@@ -149,7 +149,10 @@ def render(folder, suite_path=Path("data/anchored_development_v1/suite.json"), *
     if "capped" in names:
         notes[0] = ("Both final decoders enforce 20 nm on step 16. Final + cap shares a maximum across all editable gaps: "
                     "5 layers for absorbers, 6 for filters.")
-        if protocol.get("constraint_conditioning"):
+        if protocol.get("constraint_conditioning") == "when-structured":
+            notes[0] = ("Both final decoders condition on and enforce 20 nm. Final + cap also conditions on and enforces "
+                        "5 layers for absorbers, 6 for filters, across all editable gaps.")
+        elif protocol.get("constraint_conditioning"):
             notes[0] = ("Both final decoders enforce 20 nm. Final + cap also conditions the denoiser and enforces "
                         "5 layers for absorbers, 6 for filters, across all editable gaps.")
     for i, note in enumerate(notes):

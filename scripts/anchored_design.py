@@ -203,6 +203,8 @@ def train(args):
         totals.update(base_loss=0., continuity_loss=0.)
     if legality:
         totals.update(boundary_loss=0., structured_loss=0., eligible_fraction=0., structured_fraction=0.)
+        if None in legality["layer_caps"]:
+            totals.update(uncapped_fraction=0.)
     if source:
         state, digest = checkpoint_identity(source)
         if expect_step is not None and state["step"] != expect_step:

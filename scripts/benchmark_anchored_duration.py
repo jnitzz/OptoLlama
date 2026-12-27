@@ -77,7 +77,8 @@ def run(args):
                     refiner="coordinate-editable-only-v1", decoder="minimum-duration-ffbs-v1",
                     modes=list(DURATION_MODES), minimum="brief.min_nm")
     if state["config"].get("legality"):
-        protocol["constraint_conditioning"] = "when-capped"
+        protocol["constraint_conditioning"] = ("when-structured" if None in state["config"]["legality"]["layer_caps"]
+                                               else "when-capped")
     if args.cap_layers:
         protocol.update(modes=["final"], cap_layers=True, maximum="brief.max_layers",
                         decoder="minimum-duration-counted-ffbs-v1")

@@ -301,7 +301,7 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         else:
             occupied = valid & (labels != self.void_id)
             limits = training_limits(labels, occupied, capacity, b["budget"], self.legality, limit_generator)
-            logits, edges = self.denoise(x, capacity, hints, t, condition, limits=limits[0], return_boundaries=True)
+            logits, edges = self.denoise(x, capacity, hints, t, condition, limits=limits.features, return_boundaries=True)
         token_error = F.cross_entropy(logits.flatten(0, 2).float(), labels.flatten(), reduction="none").reshape_as(labels)
         material = (token_error * valid).sum() / valid.sum().clamp_min(1)
         length_error = F.cross_entropy(condition[-2].flatten(0, 1).float(), reference.flatten(), reduction="none")
@@ -317,9 +317,12 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         if self.legality is not None:
             boundary = boundary_loss(edges, labels, occupied)
             mass = structured_loss(logits, capacity, b["candidate_valid"], limits, self.legality)
+            selected = limits.eligible[limits.indices]
             losses.update(boundary_loss=boundary, structured_loss=mass,
-                          eligible_fraction=limits[2].float().mean(),
-                          structured_fraction=limits[2][limits[3]].float().sum() / labels.size(0))
+                          eligible_fraction=limits.eligible.float().mean(),
+                          structured_fraction=selected.float().sum() / labels.size(0))
+            if None in self.legality["layer_caps"]:
+                losses["uncapped_fraction"] = (selected & (limits.caps[limits.indices] == -1)).float().sum() / labels.size(0)
             losses["loss"] = (losses["loss"] + self.legality["boundary_weight"] * boundary
                               + self.legality["structured_weight"] * mass)
         if diagnostics:
@@ -388,8 +391,9 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         flat_capacity = capacity.flatten()
         x = torch.full(shape, self.void_id, device=capacity.device, dtype=torch.long)
         constraints = {}
-        if self.legality is not None and max_layers is not None:
-            limits = capacity.new_tensor([min_layer_bins, max_layers], dtype=torch.float32)
+        if self.legality is not None and (max_layers is not None or
+                                         (duration_mode != "control" and None in self.legality["layer_caps"])):
+            limits = capacity.new_tensor([min_layer_bins, -1 if max_layers is None else max_layers], dtype=torch.float32)
             constraints["limits"] = limits.expand(shape[0], -1)
         if bool(valid.any()):
             x.masked_fill_(valid, self.mask_id)

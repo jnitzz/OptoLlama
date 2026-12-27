@@ -465,21 +465,34 @@ the new total loss, with 05. No data regeneration or TMM in the training loop.
 - Keep all 05 supervision and corruption. Add balanced material-interface
   BCE (weight 0.05) on adjacent occupied bins in the same gap. The head
   supervises shared bin representations; it does not overwrite sampled bins.
-- Draw a 5- or 6-layer cap independently of the clean field. Check the
-  reference against that shared cap, the 20 nm minimum and one VOID suffix
-  per gap. Only feasible examples with capacity and a budget of at most
-  400 bins receive these conditions, with 25% dropout. Others remain in
-  the batch without constraint inputs or structured loss.
+- Independently draw a minimum of 2, 3, 4, 5 or 6 bins (10-30 nm, equal
+  probability) and a shared maximum of 3, 5, 6, 10, 16, 24 or no limit
+  (10%, 10%, 10%, 15%, 15%, 10%, 30%). A YAML `null` means no layer
+  limit, not zero layers. All caps count generated runs across gaps only.
+  The mixture describes draws **before** checking the reference. Never
+  truncate or relabel a reference to satisfy the sampled constraints.
+  Only feasible examples with capacity and a budget of at most 400 bins
+  receive these conditions, with 25% dropout. Others remain in the batch
+  without constraint inputs or structured loss.
 - On a random subset of up to four feasible examples per batch of 16,
   add 0.05 times the negative log probability of *all legal fields* divided
-  by total allocated bins in that subset. The differentiable FP32 calculation
-  sums legal runs per gap, then combines gap counts under the single cap.
-  Track `boundary_loss`, `structured_loss`, `eligible_fraction` and
-  `structured_fraction`. These fractions are over all batch rows.
+  by total allocated bins in that subset. Capped rows combine per-gap
+  count distributions. Uncapped rows instead use a bidirectional log-space
+  scan with FP64 accumulation and first-order occupancy gradients, enforcing
+  the sampled minimum and trailing VOID without a count dimension.
+  Track `boundary_loss`, `structured_loss`, `eligible_fraction`,
+  `structured_fraction` and `uncapped_fraction`. Fractions use the entire
+  batch as denominator. Divide the last by `structured_fraction` when
+  nonzero to see the uncapped share of actual structured supervision.
 
-For capped inference use `--duration-mode final --min-layer-nm 20 --max-layers 5`
-(or 6). In 06 the constraints inform every denoising step; only the last
-endpoint is restricted. Without a cap, no constraint embedding is supplied.
+For capped inference use `--duration-mode final --min-layer-nm 20 --max-layers 5`.
+Omit `--max-layers` for minimum-only decoding. The minimum is rounded
+up to the 5 nm grid. Variable 06 checkpoints condition on both settings
+throughout denoising, but only constrain the last endpoint in final mode.
+Minimum-only conditioning uses a cap feature of -1; control mode omits
+both inputs. Older fixed 06 checkpoints keep their previous behavior.
+Fork from 05 E7 into an empty 06 directory; do not resume a fixed-06
+training checkpoint with the new config.
 For the matched 48 briefs, run both duration benchmarks on the same GPU
 allocation with the frozen suite, then render the comparison:
 

@@ -134,6 +134,28 @@ def test_duration_ablation_keeps_depth_and_anchors(recipe, config, monkeypatch):
                     "cover", "absorber", "rear-spacer"]
 
 
+@pytest.mark.parametrize("variable", [True, False])
+def test_limit_conditioning_distinguishes_control_uncapped_and_zero(recipe, config, variable):
+    settings = yaml.safe_load((ROOT / "configs/anchored_depth_field_06.yaml").read_text())["legality"]
+    if not variable:
+        settings.update(minimum_bins=4, layer_caps=[5, 6])
+        settings.pop("layer_cap_probs")
+    model = build(config | {"legality": settings}).eval()
+    b = batch_conditions([recipe], model.max_candidates)
+    observed = []
+    model.limit_embedding.register_forward_pre_hook(lambda module, args: observed.append((args[0][0] * 8).tolist()))
+    for mode, cap in [("control", None), ("final", None), ("final", 0), ("final", 3)]:
+        observed.clear()
+        out = model.sample(b, steps=2, fixed_capacity=torch.tensor([[15, 7, 0, 6]]),
+                           duration_mode=mode, min_layer_bins=3, max_layers=cap)
+        if mode == "control" or (cap is None and not variable):
+            assert not observed
+        else:
+            assert observed == [[3, -1 if cap is None else cap]] * 2
+        if cap == 0:
+            assert out["fields"].eq(-1).all()
+
+
 def test_split_temperatures_preserve_seeded_depth_and_shared_sampling(recipe, config, monkeypatch):
     model = build(config).eval()
     b = batch_conditions([recipe] * 4, model.max_candidates)
