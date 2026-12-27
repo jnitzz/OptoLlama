@@ -39,6 +39,10 @@ def sample_source(recipe, brief, model, args, batch, *, depth_hints=None, fixed_
                           depth_temperature=depth_temperature, material_temperature=material_temperature,
                           void_temperature=void_temperature,
                           material_temperature_schedule=getattr(args, "material_temperature_schedule", None),
+                          void_temperature_schedule=getattr(args, "void_temperature_schedule", None),
+                          duration_mode=getattr(args, "duration_mode", "control"),
+                          min_layer_bins=getattr(args, "min_layer_bins", 4),
+                          max_layers=brief["max_layers"] if getattr(args, "cap_layers", False) else None,
                           depth_hints=depth_hints, fixed_capacity=fixed_capacity, capacity_policy=capacity_policy)
     arrays = {k: v.cpu() for k, v in result.items() if k != "anchor_nm"}
     outputs = [from_field(recipe, f.tolist()) for f in arrays["fields"]]

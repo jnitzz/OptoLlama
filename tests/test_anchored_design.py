@@ -95,6 +95,45 @@ def test_oracle_hints_use_the_same_sampler_and_keep_closed_gaps_empty(recipe, co
         model.sample(b, steps=1, depth_hints=torch.tensor([[19, 11, 1, 9]]))
 
 
+def test_duration_ablation_keeps_depth_and_anchors(recipe, config, monkeypatch):
+    import optollama.model.anchored_depth_field_dfm as anchored
+
+    model = build(config).eval()
+    b = batch_conditions([recipe] * 2, model.max_candidates)
+    cap = torch.tensor([[19, 3, 0, 9], [0, 13, 0, 0]])
+    calls = []
+    decode = anchored.duration_endpoint
+
+    def trace(*args, **kwargs):
+        calls.append(True)
+        return decode(*args, **kwargs)
+
+    monkeypatch.setattr(anchored, "duration_endpoint", trace)
+
+    def sample(**kwargs):
+        return model.sample(b, steps=4, depth_temperature=1., void_temperature=1.,
+                            material_temperature_schedule=[1., .75, .5, .15],
+                            fixed_capacity=cap, generator=torch.Generator().manual_seed(7), **kwargs)
+
+    legacy = sample()
+    for mode, count in (("control", 0), ("final", 1), ("early-final", 3), ("all", 4)):
+        calls.clear()
+        result = sample(duration_mode=mode)
+        assert len(calls) == count
+        repeat = sample(duration_mode=mode)
+        for key in result:
+            assert torch.equal(result[key], repeat[key])
+            if key != "fields" or mode == "control":
+                assert torch.equal(result[key], legacy[key])
+        if mode != "control":
+            assert result["fields"][0, 1].eq(-1).all()
+            for fields in result["fields"]:
+                stack = recipe.assemble(fields.tolist(), (500000, 34.75, 80))
+                assert all(layer.thickness_nm >= 20 for name, layer in stack if name.startswith("generated/"))
+                assert [name for name, _ in stack if not name.startswith("generated/")] == [
+                    "cover", "absorber", "rear-spacer"]
+
+
 def test_split_temperatures_preserve_seeded_depth_and_shared_sampling(recipe, config, monkeypatch):
     model = build(config).eval()
     b = batch_conditions([recipe] * 4, model.max_candidates)
@@ -166,6 +205,43 @@ def test_scheduled_material_sampling(recipe, config, monkeypatch):
     assert all(torch.equal(scheduled[k], repeated[k]) for k in scheduled)
 
 
+def test_scheduled_void_sampling(recipe, config, monkeypatch):
+    import optollama.model.anchored_depth_field_dfm as anchored
+
+    model = build(config).eval()
+    b = batch_conditions([recipe] * 4, model.max_candidates)
+    material = [1., .75, .5, .15]
+    void = [2.5, 1., .25, .05]
+
+    def sample(**kwargs):
+        return model.sample(b, steps=16, depth_temperature=1., material_temperature_schedule=material,
+                            generator=torch.Generator().manual_seed(7), **kwargs)
+
+    fixed = sample(void_temperature=1.)
+    constant = sample(void_temperature_schedule=[1.] * 4)
+    assert all(torch.equal(fixed[k], constant[k]) for k in fixed)
+    with pytest.raises(ValueError, match="either"):
+        sample(void_temperature=1., void_temperature_schedule=void)
+    for bad in ([], [0.], [float("nan")], [1.] * 17):
+        with pytest.raises(ValueError):
+            sample(void_temperature_schedule=bad)
+
+    recorded = []
+    split = anchored.split_endpoint_logits
+
+    def trace(logits, material_temperature, void_temperature):
+        recorded.append((material_temperature, void_temperature))
+        return split(logits, material_temperature, void_temperature)
+
+    monkeypatch.setattr(anchored, "split_endpoint_logits", trace)
+    scheduled = sample(void_temperature_schedule=void)
+    assert recorded == [pair for pair in zip(material, void) for _ in range(4)]
+    for key in ("hints", "capacity"):
+        assert torch.equal(fixed[key], scheduled[key])
+    repeated = sample(void_temperature_schedule=void)
+    assert all(torch.equal(scheduled[k], repeated[k]) for k in scheduled)
+
+
 def test_material_temperature_phases():
     from optollama.model.anchored_depth_field_dfm import material_temperatures
 
@@ -226,6 +302,17 @@ def test_benchmark_temperature_cases():
     assert temperature_cases(args) == [(name, name, 1., None, 1.)]
     args.void_temperature = None
     with pytest.raises(ValueError, match="requires depth and VOID"):
+        temperature_cases(args)
+    args.void_temperature_schedule = [2.5, 1., .25, .05]
+    prefix = "d1-v-schedule-2.5-1-0.25-0.05"
+    name = prefix + "-schedule-1-0.75-0.5-0.15"
+    assert temperature_cases(args) == [(name, name, 1., None, None)]
+    args.material_temperature_schedule = None
+    args.material_temperature = .5
+    name = prefix + "-m0.5"
+    assert temperature_cases(args) == [(name, name, 1., .5, None)]
+    args.void_temperature = 1.
+    with pytest.raises(ValueError):
         temperature_cases(args)
 
 

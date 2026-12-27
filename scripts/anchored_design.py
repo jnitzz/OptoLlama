@@ -21,7 +21,8 @@ from optollama.data.anchored_design import DZ_NM, Goal, batch_conditions, load_r
 from optollama.data.anchored_design_pilot import pilot_example
 from optollama.data.anchored_design_shards import ShardedDesignData
 from optollama.data.solar_coating_shards import write_json_atomic
-from optollama.model.anchored_depth_field_dfm import AnchoredDepthFieldDFM, material_temperatures, sampling_temperatures
+from optollama.model.anchored_depth_field_dfm import AnchoredDepthFieldDFM, sampling_temperatures, temperature_phases
+from optollama.model.anchored_duration import DURATION_MODES
 from optollama.model.open_vocab_depth_field import OpenVocabularyDepthFieldConfig
 from optollama.model.open_vocab_depth_field_dfm import DiscreteFlowConfig
 
@@ -37,7 +38,8 @@ def build(conf):
     randomized = conf.get("fork_arm") == "anchored-02" or conf.get("training", {}).get("from_scratch", False)
     settings = conf["allocation_training"] if randomized or "structural_training" in conf else None
     return AnchoredDepthFieldDFM(model, DiscreteFlowConfig.from_dict(conf["flow"]), conf["revision"],
-                                conf.get("context_tokens", 12), settings, conf.get("structural_training"))
+                                conf.get("context_tokens", 12), settings, conf.get("structural_training"),
+                                conf.get("legality"))
 
 
 def pilot(conf, split, index):
@@ -97,11 +99,30 @@ def sampling_steps(conf, override):
 def check_structural_source(state, conf):
     """Only the structural objective and fork metadata may differ from the parent."""
     expected = conf.copy()
-    epoch = expected.pop("structural_training")["source_epoch"]
-    expected["training"] = dict(expected["training"], from_scratch=True)
+    if "legality" in expected:
+        epoch = expected.pop("legality")["source_epoch"]
+        if state["step"] * state["batch_size"] != epoch * conf["pilot"]["train_examples"]:
+            raise ValueError("Expected a complete parent with full batches.")
+    else:
+        epoch = expected.pop("structural_training")["source_epoch"]
+        expected["training"] = dict(expected["training"], from_scratch=True)
     if (state["config"] != expected or state["epoch"] != epoch or state["batch_index"] != 0
             or state["samples_seen"] != epoch * conf["pilot"]["train_examples"]):
         raise ValueError(f"Expected a completed matching parent epoch {epoch} with the original training schedule.")
+
+
+def load_legality_parent(model, optimizer, state):
+    """06 appends two modules; retain all parent moments and start only these parameters fresh."""
+    new = ["limit_embedding.weight", "boundary_head.weight", "boundary_head.bias"]
+    missing, unexpected = model.load_state_dict(state["model"], strict=False)
+    names = [name for name, _ in model.named_parameters()]
+    param_names = set(names)
+    groups = state["optimizer"]["param_groups"]
+    if (missing != new or unexpected or names[-len(new):] != new or len(groups) != 1
+            or groups[0]["params"] != list(range(len(names) - len(new)))
+            or [key for key in state["model"] if key in param_names] != names[:-len(new)]):
+        raise ValueError("Unexpected 05 parameter layout; cannot transfer optimizer safely.")
+    optimizer.load_state_dict(dict(state["optimizer"], param_groups=[dict(groups[0], params=list(range(len(names))))]))
 
 
 def train(args):
@@ -112,6 +133,9 @@ def train(args):
     training = conf.get("training", {})
     scratch = training.get("from_scratch", False)
     structure = conf.get("structural_training")
+    legality = conf.get("legality")
+    if legality is not None and (structure is None or not 0 < legality["learning_rate"] <= conf["pilot"]["learning_rate"]):
+        raise ValueError("Legality training requires a structural parent and a positive fine-tuning LR.")
     fork = getattr(args, "fork_from", None)
     scheduled = scratch or structure is not None
     if fork and structure is None:
@@ -120,7 +144,7 @@ def train(args):
         if (scratch or arm or source or expect_step is not None or bool(fork) == bool(args.resume)
                 or "fork_arm" in conf):
             raise ValueError("Structural training requires exactly one of --fork-from or --resume.")
-        if not structure["source_epoch"] < args.epochs <= training["epochs"]:
+        if not (legality or structure)["source_epoch"] < args.epochs <= training["epochs"]:
             raise ValueError("Choose a stop epoch after the fork within the original schedule.")
         if fork and (args.out.resolve() == fork.resolve().parent or
                      (args.out.exists() and any(args.out.iterdir()))):
@@ -169,6 +193,7 @@ def train(args):
                       if model.allocation_training is not None else None)
     defect_gen = (torch.Generator(device=args.device).manual_seed(p["seed"] + 73)
                   if structure is not None else None)
+    limit_gen = torch.Generator(device=args.device).manual_seed(p["seed"] + 89) if legality else None
     diagnostics = bool(arm or scheduled)
     step, epoch, batch_index, history = 0, 0, 0, []
     lineage, samples_seen = None, 0
@@ -176,6 +201,8 @@ def train(args):
     totals = {"loss": 0., "material_loss": 0., "length_loss": 0., "anchor_loss": 0.}
     if structure is not None:
         totals.update(base_loss=0., continuity_loss=0.)
+    if legality:
+        totals.update(boundary_loss=0., structured_loss=0., eligible_fraction=0., structured_fraction=0.)
     if source:
         state, digest = checkpoint_identity(source)
         if expect_step is not None and state["step"] != expect_step:
@@ -190,13 +217,18 @@ def train(args):
         if fork:
             state, digest = checkpoint_identity(fork)
             check_structural_source(state, conf)
+            if legality and digest != legality["parent_sha256"]:
+                raise ValueError("Anchored 06 requires the pinned Anchored 05 E7 checkpoint.")
         else:
             state = read_checkpoint(args.resume)
         if ((not fork and state["config"] != conf) or state["batch_size"] != args.batch_size or state["device_type"] != device_type
                 or state.get("dataset_id") != dataset_id):
             raise ValueError("Resume requires the original config, batch size, device type, and dataset manifest.")
-        model.load_state_dict(state["model"])
-        optimizer.load_state_dict(state["optimizer"])
+        if fork and legality:
+            load_legality_parent(model, optimizer, state)
+        else:
+            model.load_state_dict(state["model"])
+            optimizer.load_state_dict(state["optimizer"])
         gen.set_state(state["generator"])
         torch.set_rng_state(state["torch_rng"])
         if state["cuda_rng"] is not None:
@@ -211,8 +243,10 @@ def train(args):
         if fork:
             lineage = dict(step=step, epoch=epoch, samples_seen=samples_seen, sha256=digest)
             print(f"Restored parent optimizer and RNGs at {lineage}", flush=True)
-        elif defect_gen is not None:
+        if defect_gen is not None and (not fork or legality):
             defect_gen.set_state(state["defect_generator"])
+        if limit_gen is not None and not fork:
+            limit_gen.set_state(state["limit_generator"])
         del state
         if not fork and training.get("save_epochs") and epoch and not batch_index:
             preserve_epoch(args.resume, epoch)
@@ -224,6 +258,7 @@ def train(args):
                         lineage=lineage, samples_seen=samples_seen, train_bins=train_bins,
                         allocation_generator=allocation_gen.get_state() if allocation_gen is not None else None,
                         **({"defect_generator": defect_gen.get_state()} if defect_gen is not None else {}),
+                        **({"limit_generator": limit_gen.get_state()} if limit_gen is not None else {}),
                         cuda_rng=torch.cuda.get_rng_state(args.device) if device_type == "cuda" else None))
         write_json_atomic(args.out / "history.json", history)
 
@@ -245,9 +280,10 @@ def train(args):
             examples = [get(split, int(i)) for i in order[offset:offset + args.batch_size]]
             yield batch_conditions([e.recipe for e in examples], model.max_candidates, args.device, examples), len(examples)
 
-    def loss(b, rng):
+    def loss(b, rng, constraint_rng):
         with torch.autocast(device_type, dtype=torch.bfloat16, enabled=bf16):
             return model.training_loss(b, generator=rng, allocation_generator=allocation_gen, defect_generator=defect_gen,
+                                       limit_generator=constraint_rng,
                                        length_weight=p["length_weight"], anchor_weight=p["anchor_weight"], diagnostics=diagnostics)
 
     def accuracies(metrics):
@@ -261,10 +297,12 @@ def train(args):
             break
         model.train()
         for b, count in batches("train", epoch, batch_index):
-            if scheduled:
+            if legality:
+                optimizer.param_groups[0]["lr"] = legality["learning_rate"]
+            elif scheduled:
                 optimizer.param_groups[0]["lr"] = sample_lr(training, p["learning_rate"], samples_seen, counts["train"])
             optimizer.zero_grad(set_to_none=True)
-            losses = loss(b, gen)
+            losses = loss(b, gen, limit_gen)
             if not torch.isfinite(losses["loss"]):
                 raise FloatingPointError(f"Non-finite training loss at step {step + 1}; latest good checkpoint was retained.")
             losses["loss"].backward()
@@ -292,9 +330,10 @@ def train(args):
         valid = {name: 0. for name in totals}
         val_bins = dict.fromkeys(BIN_METRICS, 0)
         val_rng = torch.Generator(device=args.device).manual_seed(p["seed"] + 9)
+        val_limits = torch.Generator(device=args.device).manual_seed(p["seed"] + 97) if legality else None
         with torch.no_grad():
             for b, count in batches("val", epoch):
-                losses = loss(b, val_rng)
+                losses = loss(b, val_rng, val_limits)
                 for name in valid:
                     valid[name] += float(losses[name]) * count
                 if diagnostics:
@@ -325,13 +364,25 @@ def infer(model, recipe, args, *, seed, spectra=True):
         raise ValueError(f"This checkpoint supports at most {model.depth_bins * DZ_NM} nm of editable depth.")
     if args.mc < 1:
         raise ValueError("MC count must be positive.")
+    duration_mode = getattr(args, "duration_mode", "control")
+    min_nm = getattr(args, "min_layer_nm", None)
+    viterbi = getattr(args, "duration_viterbi", False)
+    if duration_mode == "control" and (min_nm is not None or viterbi):
+        raise ValueError("Choose a structured --duration-mode to use minimum thickness or Viterbi.")
+    if min_nm is None:
+        min_nm = 20.
+    if not math.isfinite(min_nm) or min_nm <= 0:
+        raise ValueError("Minimum thickness must be finite and positive.")
     batch = batch_conditions([recipe] * args.mc, model.max_candidates, args.device)
     gen = torch.Generator(device=args.device).manual_seed(seed)
     start = perf_counter()
     result = model.sample(batch, steps=args.steps, temperature=args.temperature, generator=gen,
+                          duration_mode=duration_mode, min_layer_bins=math.ceil(min_nm / DZ_NM),
+                          duration_viterbi=viterbi, max_layers=getattr(args, "max_layers", None),
                           depth_temperature=getattr(args, "depth_temperature", None),
                           material_temperature=getattr(args, "material_temperature", None),
                           material_temperature_schedule=getattr(args, "material_temperature_schedule", None),
+                          void_temperature_schedule=getattr(args, "void_temperature_schedule", None),
                           void_temperature=getattr(args, "void_temperature", None))
     output = {k: v.cpu().numpy() for k, v in result.items()}
     sample_secs = perf_counter() - start
@@ -401,13 +452,25 @@ def evaluate(args):
                       counterfactual_absorber_floor=pair, rows=rows)
         print(report["groups"], flush=True)
     report.update(checkpoint=str(args.checkpoint), checkpoint_step=state["step"], steps=args.steps, mc=args.mc,
-                  depth_temperature=depth, void_temperature=void)
+                  depth_temperature=depth)
+    if args.duration_mode != "control":
+        if getattr(args, "max_layers", None) is not None:
+            report["max_layers"] = args.max_layers
+        minimum = args.min_layer_nm if args.min_layer_nm is not None else 20.
+        report.update(duration_mode=args.duration_mode, duration_viterbi=args.duration_viterbi,
+                      min_layer_nm=minimum, min_layer_bins=math.ceil(minimum / DZ_NM))
+    void_schedule = getattr(args, "void_temperature_schedule", None)
+    if void_schedule is not None:
+        report.update(void_temperature_schedule=void_schedule,
+                      void_temperatures=temperature_phases(args.steps, void_schedule))
+    else:
+        report["void_temperature"] = void
     if args.material_temperature_schedule is not None:
         report.update(material_temperature_schedule=args.material_temperature_schedule,
-                      material_temperatures=material_temperatures(args.steps, args.material_temperature_schedule))
+                      material_temperatures=temperature_phases(args.steps, args.material_temperature_schedule))
     else:
         report["material_temperature"] = material
-    if args.material_temperature_schedule is None and depth == material == void:
+    if void_schedule is None and args.material_temperature_schedule is None and depth == material == void:
         report["temperature"] = depth
     args.out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(args.out, report)
@@ -439,13 +502,21 @@ def main():
         p.add_argument("--checkpoint", type=Path, required=True)
         p.add_argument("--steps", type=int, help="Override the checkpoint sampling steps (legacy default 16).")
         p.add_argument("--mc", type=int, default=4)
+        p.add_argument("--duration-mode", choices=DURATION_MODES, default="control",
+                       help="Constrain endpoint runs on the final, first half plus final, or all steps.")
+        p.add_argument("--min-layer-nm", type=float, help="Minimum generated layer width (default 20 nm, rounded up).")
+        p.add_argument("--max-layers", type=int, help="Total generated layers across gaps (--duration-mode final).")
+        p.add_argument("--duration-viterbi", action="store_true", help="Use the best legal endpoint instead of sampling.")
         p.add_argument("--temperature", type=float, default=.5, help="Shared sampling temperature.")
         p.add_argument("--depth-temperature", type=float, help="Override the initial gap-length temperature.")
         material = p.add_mutually_exclusive_group()
         material.add_argument("--material-temperature", type=float, help="Override the material identity temperature.")
         material.add_argument("--material-temperature-schedule", type=float, nargs="+",
                               help="Material temperatures in equal phases, from first step to last.")
-        p.add_argument("--void-temperature", type=float, help="Occupancy temperature (defaults to material temperature).")
+        void = p.add_mutually_exclusive_group()
+        void.add_argument("--void-temperature", type=float, help="Occupancy temperature (defaults to material temperature).")
+        void.add_argument("--void-temperature-schedule", type=float, nargs="+",
+                          help="Occupancy temperatures in equal phases, from first step to last.")
         p.add_argument("--seed", type=int, default=42)
     for p in (t, s, b):
         p.add_argument("--out", type=Path, required=True)

@@ -280,8 +280,9 @@ For staged material sampling, replace `--material-temperature` with
 `--material-temperature-schedule` in inference or benchmarking. Each value
 covers an equal fraction of denoising time, with phase boundaries rounded
 up to whole steps. Specify one to as many positive finite values as steps.
-The benchmark requires explicit depth and VOID temperatures, which stay
-constant. It records both the phases and the temperature used on every step.
+For scheduled benchmarks set depth explicitly and supply either a fixed
+temperature or a schedule for each of material and VOID. Depth stays fixed.
+The benchmark records the phases and the temperature used on every step.
 For example, use four steps each at 1.0, 0.75, 0.5 and 0.15:
 
 ```bash
@@ -291,6 +292,97 @@ python -u -m scripts.benchmark_anchored_temperatures \
   --steps 16 --depth-temperature 1.0 --void-temperature 1.0 \
   --material-temperature-schedule 1.0 0.75 0.5 0.15 --workers 4 --device cuda
 ```
+
+Use `--void-temperature-schedule` instead of `--void-temperature` in inference
+or benchmarking to schedule occupancy independently of material identity.
+The same phase rules apply, including the final prefix decoding step.
+Run both passes below to compare raw MC8 proposals and the 32-call refiner
+with the same seeds on the 48 development briefs:
+
+```bash
+out=data/output_ANCHORED_DEPTH_FIELD_05
+for mode in refined raw; do
+  dest="$out/benchmark-e07-s16-dual-schedule"
+  opts=()
+  if [ "$mode" = raw ]; then
+    dest="$dest-raw"
+    opts=(--raw-only)
+  fi
+  python -u -m scripts.benchmark_anchored_temperatures \
+    --checkpoint "$out/epoch-0007.pt" --out "$dest" "${opts[@]}" \
+    --steps 16 --depth-temperature 1 --workers 4 --device cuda \
+    --material-temperature-schedule 1 .75 .5 .15 \
+    --void-temperature-schedule 2.5 1 .25 .05
+done
+```
+
+## Stage 1: minimum-duration sampling without retraining
+
+The anchored sampler defaults to `--duration-mode control` (unchanged).
+For `scripts.anchored_design sample` or `benchmark`, use one of:
+
+- `--duration-mode final`: constrain just the final endpoint.
+- `--duration-mode early-final`: constrain the first half (rounded up) and final endpoint.
+- `--duration-mode all`: constrain every proposed endpoint.
+
+The default minimum is 20 nm per generated material run. Override with
+`--min-layer-nm 15`, for example. Values round **up** to the 5 nm grid.
+Constraints apply within each editable gap; they do not modify native anchor
+thicknesses. Empty gaps remain legal, including capacities below the minimum.
+By default there is no maximum layer count. With `--duration-mode final`,
+use `--max-layers K` to cap the **sum** of generated material runs across
+all editable gaps in a candidate. Anchors are excluded and runs on opposite
+sides of an anchor count separately. Zero allows only empty gaps. Mixed intermediate DFM
+states are not constrained, because the block update may use just part of an
+endpoint. The final update uses the whole endpoint.
+
+The decoder conditions the temperature-adjusted per-bin distribution on
+legal runs followed by a single VOID suffix. It sums over all legal stopping
+positions, including zero, rather than picking the old maximum-score stop
+and then drawing materials independently. Thus the comparison also changes
+stop selection. There are no learned transition scores. Forward filtering
+and backward sampling run on CPU with double-precision log scores, even when
+the denoiser is on CUDA. Use `--duration-viterbi` to maximize the full legal
+endpoint score instead. This does not disable randomness in gap allocations
+or DFM updates.
+
+The optional count constraint leaves legal final samples unchanged. For
+over-limit draws it samples a replacement from the joint legal distribution,
+carrying a count state between gaps and tracing backwards across the stack.
+It does not truncate a gap or change its capacity. With Viterbi the replacement
+is the best legal stack. The additional CPU work and memory per rejected draw
+scale linearly with K, summed gap capacity and the number of candidate materials.
+
+To run the capped arm after the four-arm comparison below, use:
+
+```bash
+run=data/output_ANCHORED_DEPTH_FIELD_05
+cap="$run/benchmark-e07-s16-duration-cap"
+python -u -m scripts.benchmark_anchored_duration --cap-layers \
+  --checkpoint "$run/epoch-0007.pt" --out "$cap" --workers 4 --device cuda
+python -m scripts.plot_anchored_duration "$cap" --baseline "$run/benchmark-e07-s16-duration"
+```
+
+This uses each brief's own maximum (five for absorbers and six for filters)
+and checks paired allocations and unchanged legal draws against the original run.
+
+Reproduce the four-arm comparison (48 briefs, MC8, 16 steps, fixed depth
+and VOID T=1, material T=1/.75/.5/.15). Requires the frozen development suite
+and the TMM dependencies. Each arm scores all eight proposals separately
+from the 32-call cleanup and refinement budget, using the same proposals.
+
+```bash
+run=data/output_ANCHORED_DEPTH_FIELD_05
+out="$run/benchmark-e07-s16-duration"
+python -u -m scripts.benchmark_anchored_duration \
+  --checkpoint "$run/epoch-0007.pt" --out "$out" --workers 4 --device cuda
+python -m scripts.plot_anchored_duration "$out"
+```
+
+Re-running the benchmark with the same protocol resumes missing briefs.
+Results include per-brief JSON, summary JSON, comparison CSV and a PDF/PNG
+dashboard. Generation times include decoder transfers and assembly; optical
+scoring and refinement are timed separately.
 
 ## Anchored 05: structural training from Anchored 04 E1
 
@@ -348,3 +440,55 @@ brief records every design, spectrum, goal check and geometry flag.
 Remove `--raw-only` and switch to a new output directory for the original
 32-call cleanup/refinement benchmark. Compare both modes against 04 at the
 same epoch and sampling settings.
+
+## Anchored 06: fabrication-aware E8 fork
+
+Use the original `anchored_design_5m_v4` manifest (5M train, 10,240 validation)
+and `output_ANCHORED_DEPTH_FIELD_05/epoch-0007.pt`. The launcher uses one H200,
+batch 16, BF16, and a fixed 1e-5 LR. Stop epoch 8 means **one more epoch**.
+The SHA-256, parent configuration, complete E7, batch size and dataset ID
+must match. The new output is `output_ANCHORED_DEPTH_FIELD_06`.
+
+```bash
+mkdir -p logs
+sbatch jobscripts/train_anchored_depth_field_06.sh fork 8
+# Only after interruption with a saved 06 progress.pt:
+# sbatch jobscripts/train_anchored_depth_field_06.sh resume 8
+```
+
+Inherited AdamW moments, RNGs and counters continue at step 2,187,500.
+Only the new constraint projection and auxiliary boundary head start at zero.
+The constraint RNG is independent and checkpointed. Saves are every 1,000
+updates and at the epoch boundary. Compare the inherited `base_loss`, not
+the new total loss, with 05. No data regeneration or TMM in the training loop.
+
+- Keep all 05 supervision and corruption. Add balanced material-interface
+  BCE (weight 0.05) on adjacent occupied bins in the same gap. The head
+  supervises shared bin representations; it does not overwrite sampled bins.
+- Draw a 5- or 6-layer cap independently of the clean field. Check the
+  reference against that shared cap, the 20 nm minimum and one VOID suffix
+  per gap. Only feasible examples with capacity and a budget of at most
+  400 bins receive these conditions, with 25% dropout. Others remain in
+  the batch without constraint inputs or structured loss.
+- On a random subset of up to four feasible examples per batch of 16,
+  add 0.05 times the negative log probability of *all legal fields* divided
+  by total allocated bins in that subset. The differentiable FP32 calculation
+  sums legal runs per gap, then combines gap counts under the single cap.
+  Track `boundary_loss`, `structured_loss`, `eligible_fraction` and
+  `structured_fraction`. These fractions are over all batch rows.
+
+For capped inference use `--duration-mode final --min-layer-nm 20 --max-layers 5`
+(or 6). In 06 the constraints inform every denoising step; only the last
+endpoint is restricted. Without a cap, no constraint embedding is supplied.
+For the matched 48 briefs, run both duration benchmarks on the same GPU
+allocation with the frozen suite, then render the comparison:
+
+```bash
+base="${OPTOLLAMA_DATA_PATH:-$PWD/data}"
+out="$base/output_ANCHORED_DEPTH_FIELD_06"
+suite="$base/anchored_development_v1"
+args=(--suite-dir "$suite" --checkpoint "$out/epoch-0008.pt" --workers 4 --device cuda)
+python -u -m scripts.benchmark_anchored_duration "${args[@]}" --out "$out/e08-duration"
+python -u -m scripts.benchmark_anchored_duration "${args[@]}" --out "$out/e08-cap" --cap-layers
+python -m scripts.plot_anchored_duration "$out/e08-cap" --baseline "$out/e08-duration" --suite "$suite/suite.json"
+```

@@ -8,6 +8,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .anchored_duration import DURATION_MODES, duration_endpoint, structured_step
+from .anchored_legality import boundary_loss, structured_loss, training_limits, validate_legality
 from .anchored_structure import continuity_loss, corrupt_visible, validate_structure
 from .depth_field_diffusion import attention_forward
 from .open_vocab_depth_field_dfm import dfm_step_flip_probability
@@ -24,11 +26,14 @@ def sampling_temperatures(temperature, depth_temperature=None, material_temperat
     return depth, material, void
 
 
-def material_temperatures(steps, schedule):
+def temperature_phases(steps, schedule):
     """Assign successive temperatures to equal fractions of the denoising trajectory."""
     if not schedule or len(schedule) > steps or not all(math.isfinite(t) and t > 0 for t in schedule):
-        raise ValueError("Provide 1 to steps positive, finite material temperatures.")
+        raise ValueError("Provide 1 to steps positive, finite temperatures.")
     return [schedule[step * len(schedule) // steps] for step in range(steps)]
+
+
+material_temperatures = temperature_phases  # Keep the original public schedule helper.
 
 
 def split_endpoint_logits(logits, material_temperature, void_temperature):
@@ -91,7 +96,8 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
 
     process = "anchored_depth_field_dfm"
 
-    def __init__(self, config, flow, revision, context_tokens=12, allocation_training=None, structural_training=None):
+    def __init__(self, config, flow, revision, context_tokens=12, allocation_training=None, structural_training=None,
+                 legality=None):
         super().__init__(config, flow, {"REVISION": revision})
         self.structural_training = structural_training
         if structural_training is not None:
@@ -117,6 +123,14 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         self.context_attention = nn.MultiheadAttention(d, config.n_heads, batch_first=True)
         self.context_norm = nn.LayerNorm(d)
         self.anchor_head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.SiLU(), nn.Linear(d, 1))
+        self.legality = legality
+        if legality is not None:
+            validate_legality(legality)
+            self.limit_embedding = nn.Linear(2, d, bias=False)
+            nn.init.zeros_(self.limit_embedding.weight)
+            self.boundary_head = nn.Linear(d, 1)
+            nn.init.zeros_(self.boundary_head.weight)
+            nn.init.zeros_(self.boundary_head.bias)
 
     def _attend(self, layer, q, memory, mask=None):
         return attention_forward(layer, q, memory, memory, fp32=self.open_vocab_config.fp32_attention,
@@ -186,7 +200,7 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         return (summary, shared, gap, materials, b["candidate_valid"], length_logits,
                 self.anchor_head(layers).squeeze(-1).sigmoid())
 
-    def denoise(self, fields, capacity, hints, t, conditions):
+    def denoise(self, fields, capacity, hints, t, conditions, *, limits=None, return_boundaries=False):
         summary, shared, gap, materials, candidate_valid, _, _ = conditions
         bsz, ngaps, width = fields.shape
         flat = bsz * ngaps
@@ -201,6 +215,8 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         length = self.length_condition(hint_feature[..., None])
         geom = self.gap_meta(torch.stack((hint_feature, capacity / self.depth_bins,
                                          (capacity - hints.clamp_min(0)) / self.depth_bins), -1))
+        if limits is not None:
+            geom = geom + self.limit_embedding(limits / 8.)[:, None]
         time = self.time_embedding(t)
         depth = depth + self.positional_encoding(depth).to(depth.dtype)
         depth = depth + (gap + geom + length + time[:, None]).reshape(flat, 1, -1).to(depth.dtype)
@@ -232,9 +248,14 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         depth = self.depth_patch_output(unpack(tokens[:, 1:])).reshape(flat, width, self.d_model)
         local = self.depth_patch_refine_norm(depth).masked_fill(~valid[..., None], 0)
         local = self.depth_patch_refine(local.transpose(1, 2).contiguous()).transpose(1, 2)
-        query = self.pointer_query(self.final_depth_norm(depth + self.depth_patch_refine_scale.to(local.dtype) * local))
+        hidden = self.final_depth_norm(depth + self.depth_patch_refine_scale.to(local.dtype) * local)
+        query = self.pointer_query(hidden)
         query = query.reshape(bsz, ngaps * width, self.d_model)
-        return self._endpoint_logits(query, materials, candidate_valid).reshape(bsz, ngaps, width, self.num_materials)
+        logits = self._endpoint_logits(query, materials, candidate_valid).reshape(bsz, ngaps, width, self.num_materials)
+        if return_boundaries:
+            edges = self.boundary_head((hidden[:, 1:] - hidden[:, :-1]).abs())
+            return logits, edges.reshape(bsz, ngaps, width - 1)
+        return logits
 
     def _partition(self, b, width, generator=None):
         return self._sample_block_source(b["candidate_valid"].repeat_interleave(b["gap_open"].size(1), dim=0),
@@ -248,7 +269,7 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         return max(1, math.ceil(capacity.max().item() / self.depth_patch_size)) * self.depth_patch_size
 
     def training_loss(self, b, *, generator=None, allocation_generator=None, length_weight=.1, anchor_weight=.1,
-                      diagnostics=False, defect_generator=None):
+                      diagnostics=False, defect_generator=None, limit_generator=None):
         reference = b["lengths"]
         if self.training and self.allocation_training is not None:
             hints, capacity = training_allocations(reference, b["gap_open"], b["budget"], self.slack_bins,
@@ -275,7 +296,12 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
                 x = corrupt_visible(x, occupied, b["candidate_valid"], t, structure,
                                     defect_generator if defect_generator is not None else generator)
         condition = self.conditions(b)
-        logits = self.denoise(x, capacity, hints, t, condition)
+        if self.legality is None:
+            logits = self.denoise(x, capacity, hints, t, condition)
+        else:
+            occupied = valid & (labels != self.void_id)
+            limits = training_limits(labels, occupied, capacity, b["budget"], self.legality, limit_generator)
+            logits, edges = self.denoise(x, capacity, hints, t, condition, limits=limits[0], return_boundaries=True)
         token_error = F.cross_entropy(logits.flatten(0, 2).float(), labels.flatten(), reduction="none").reshape_as(labels)
         material = (token_error * valid).sum() / valid.sum().clamp_min(1)
         length_error = F.cross_entropy(condition[-2].flatten(0, 1).float(), reference.flatten(), reduction="none")
@@ -288,6 +314,14 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
             continuity = continuity_loss(logits, labels, occupied)
             losses.update(base_loss=losses["loss"], continuity_loss=continuity)
             losses["loss"] = losses["base_loss"] + structure["continuity_weight"] * continuity
+        if self.legality is not None:
+            boundary = boundary_loss(edges, labels, occupied)
+            mass = structured_loss(logits, capacity, b["candidate_valid"], limits, self.legality)
+            losses.update(boundary_loss=boundary, structured_loss=mass,
+                          eligible_fraction=limits[2].float().mean(),
+                          structured_fraction=limits[2][limits[3]].float().sum() / labels.size(0))
+            losses["loss"] = (losses["loss"] + self.legality["boundary_weight"] * boundary
+                              + self.legality["structured_weight"] * mass)
         if diagnostics:
             with torch.no_grad():
                 correct = logits.argmax(-1) == labels
@@ -299,16 +333,25 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
 
     @torch.no_grad()
     def sample(self, b, *, steps=16, temperature=1., depth_temperature=None, material_temperature=None,
-               void_temperature=None, material_temperature_schedule=None, generator=None,
-               depth_hints=None, fixed_capacity=None, capacity_policy=None):
+               void_temperature=None, material_temperature_schedule=None, void_temperature_schedule=None, generator=None,
+               depth_hints=None, fixed_capacity=None, capacity_policy=None,
+               duration_mode="control", min_layer_bins=4, duration_viterbi=False, max_layers=None):
         if steps < 1:
             raise ValueError("Sampling requires positive steps.")
+        if duration_mode not in DURATION_MODES or type(min_layer_bins) is not int or min_layer_bins < 1:
+            raise ValueError("Invalid duration mode or minimum layer width.")
+        if max_layers is not None and (duration_mode != "final" or type(max_layers) is not int or max_layers < 0):
+            raise ValueError("A nonnegative maximum layer count requires final-only decoding.")
         if material_temperature_schedule is not None and material_temperature is not None:
             raise ValueError("Choose either a fixed material temperature or a schedule.")
+        if void_temperature_schedule is not None and void_temperature is not None:
+            raise ValueError("Choose either a fixed VOID temperature or a schedule.")
         depth_temperature, material_temperature, void_temperature = sampling_temperatures(
             temperature, depth_temperature, material_temperature, void_temperature)
-        temperatures = (material_temperatures(steps, material_temperature_schedule)
+        temperatures = (temperature_phases(steps, material_temperature_schedule)
                         if material_temperature_schedule is not None else [material_temperature] * steps)
+        void_temperatures = (temperature_phases(steps, void_temperature_schedule)
+                             if void_temperature_schedule is not None else [void_temperature] * steps)
         c = self.conditions(b)
         lengths, anchor_fraction = c[-2:]
         remaining = b["budget"].clone()
@@ -344,19 +387,32 @@ class AnchoredDepthFieldDFM(OpenVocabularyRevisableLengthDFM):
         valid = active_bins(capacity.flatten(), width).reshape(shape)
         flat_capacity = capacity.flatten()
         x = torch.full(shape, self.void_id, device=capacity.device, dtype=torch.long)
+        constraints = {}
+        if self.legality is not None and max_layers is not None:
+            limits = capacity.new_tensor([min_layer_bins, max_layers], dtype=torch.float32)
+            constraints["limits"] = limits.expand(shape[0], -1)
         if bool(valid.any()):
             x.masked_fill_(valid, self.mask_id)
             partition, blocks = self._partition(b, width, generator)
             for step, material_temperature in enumerate(temperatures):
+                void_temperature = void_temperatures[step]
                 t = torch.full((shape[0],), 1 - step / steps, device=x.device)
                 final = step == steps - 1
-                logits = self.denoise(x, capacity, hints, t, c).reshape(-1, width, self.num_materials)
+                logits = self.denoise(x, capacity, hints, t, c, **constraints).reshape(-1, width, self.num_materials)
                 endpoint_temperature = material_temperature
                 if void_temperature != material_temperature:
                     logits = split_endpoint_logits(logits, material_temperature, void_temperature)
                     endpoint_temperature = 1.
-                endpoint = self._sample_endpoint(logits, flat_capacity, final=final, temperature=endpoint_temperature,
-                                                 top_k=0, deterministic=False, generator=generator).reshape(shape)
+                if structured_step(duration_mode, step, steps):
+                    endpoint = duration_endpoint(
+                        logits.float() / max(endpoint_temperature, 1e-6), flat_capacity,
+                        b["candidate_valid"].repeat_interleave(shape[1], dim=0), min_layer_bins,
+                        generator=generator, viterbi=duration_viterbi,
+                        max_layers=max_layers, gaps_per_stack=shape[1])
+                else:
+                    endpoint = self._sample_endpoint(logits, flat_capacity, final=final, temperature=endpoint_temperature,
+                                                     top_k=0, deterministic=False, generator=generator)
+                endpoint = endpoint.reshape(shape)
                 if final:
                     x = torch.where(valid, endpoint, self.void_id)
                 else:

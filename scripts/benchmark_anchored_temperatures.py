@@ -9,7 +9,7 @@ import torch
 from optollama.data.anchored_design import DZ_NM, batch_conditions
 from optollama.data.solar_coating_shards import read_json, write_json_atomic
 from optollama.evaluation.anchored_development import FAMILIES, score_design, unpack_recipe, valid_gaps
-from optollama.model.anchored_depth_field_dfm import material_temperatures, sampling_temperatures
+from optollama.model.anchored_depth_field_dfm import sampling_temperatures, temperature_phases
 from scripts.anchored_design import build, checkpoint_identity, sampling_steps
 from scripts.benchmark_anchored_development import evaluate_arm, execute_cases, read_suite, sample_source
 from scripts.benchmark_anchored_forks import mixed_capacity
@@ -80,13 +80,21 @@ def metrics(rows):
 def temperature_cases(args):
     """Keep shared-temperature result keys and cache paths compatible with earlier runs."""
     schedule = getattr(args, "material_temperature_schedule", None)
-    if schedule is not None:
-        if (args.depth_temperature is None or args.void_temperature is None or
-                args.material_temperature is not None or args.temperatures or args.reuse_03):
-            raise ValueError("A schedule requires depth and VOID temperatures and no fixed or reused cases.")
-        depth, _, void = sampling_temperatures(args.depth_temperature, void_temperature=args.void_temperature)
-        name = f"d{depth:g}-v{void:g}-schedule-" + "-".join(f"{t:g}" for t in schedule)
-        return [(name, name, depth, None, void)]
+    void_schedule = getattr(args, "void_temperature_schedule", None)
+    if schedule is not None or void_schedule is not None:
+        if (args.depth_temperature is None or args.temperatures or args.reuse_03 or
+                (args.void_temperature is None) == (void_schedule is None) or
+                (args.material_temperature is None) == (schedule is None)):
+            raise ValueError("A schedule requires depth and VOID temperatures and a material setting; "
+                             "choose one fixed value or schedule per channel, without shared or reused cases.")
+        depth, material, void = sampling_temperatures(args.depth_temperature, material_temperature=args.material_temperature,
+                                                      void_temperature=args.void_temperature)
+        occupancy = (f"v{void:g}" if void_schedule is None else
+                     "v-schedule-" + "-".join(f"{t:g}" for t in void_schedule))
+        identity = (f"m{material:g}" if schedule is None else
+                    "schedule-" + "-".join(f"{t:g}" for t in schedule))
+        name = f"d{depth:g}-{occupancy}-{identity}"
+        return [(name, name, depth, args.material_temperature, args.void_temperature)]
     if args.depth_temperature is not None or args.material_temperature is not None or args.void_temperature is not None:
         if args.depth_temperature is None or args.material_temperature is None or args.temperatures or args.reuse_03:
             raise ValueError("Supply both split temperatures without --temperatures or --reuse-03.")
@@ -118,10 +126,13 @@ def run(args):
     if getattr(args, "material_temperature_schedule", None) is not None:
         protocol.update(depth_temperature=args.depth_temperature,
                         material_temperature_schedule=args.material_temperature_schedule,
-                        material_temperatures=material_temperatures(args.steps, args.material_temperature_schedule))
+                        material_temperatures=temperature_phases(args.steps, args.material_temperature_schedule))
     elif args.depth_temperature is not None:
         protocol.update(depth_temperature=args.depth_temperature, material_temperature=args.material_temperature)
-    if args.void_temperature is not None:
+    if getattr(args, "void_temperature_schedule", None) is not None:
+        protocol.update(void_temperature_schedule=args.void_temperature_schedule,
+                        void_temperatures=temperature_phases(args.steps, args.void_temperature_schedule))
+    elif args.void_temperature is not None:
         protocol["void_temperature"] = args.void_temperature
     if args.reuse_03:
         saved = read_json(args.reuse_03 / "protocol.json")
@@ -200,6 +211,9 @@ if __name__ == "__main__":
     material.add_argument("--material-temperature", type=float, help="Temperature for material identity.")
     material.add_argument("--material-temperature-schedule", type=float, nargs="+",
                           help="Material temperatures in equal phases, from first step to last. Set depth and VOID too.")
-    parser.add_argument("--void-temperature", type=float, help="Occupancy temperature (defaults to material temperature).")
+    void = parser.add_mutually_exclusive_group()
+    void.add_argument("--void-temperature", type=float, help="Fixed occupancy temperature.")
+    void.add_argument("--void-temperature-schedule", type=float, nargs="+",
+                      help="Occupancy temperatures in equal phases. Set depth and material too.")
     torch.set_num_threads(1)
     run(parser.parse_args())
