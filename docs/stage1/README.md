@@ -4,6 +4,8 @@ Run from the repository root in an environment with the [project dependencies](.
 
 Training loads [base.yaml](../../configs/stage1/base.yaml), the selected profile and repeated dotted `--set` overrides. The optional positional method overrides `EXPERIMENT.METHOD`. The two options are `masked` and `uniform`.
 
+For 256, 512 and 1,024 sampling steps with existing checkpoints, see [fractional-time evaluation](FRACTIONAL.md).
+
 ## Local checks
 
 ```sh

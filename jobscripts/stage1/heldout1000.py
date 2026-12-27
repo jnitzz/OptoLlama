@@ -12,6 +12,7 @@
 
 Use python jobscripts/stage1/heldout1000.py --check RUN to check the split on CPU.
 Use RUN --steps 4 8 16 64 to complement a completed 32-step evaluation.
+Use RUN --fractional --steps 256 512 1024 for unrounded inference times.
 The 1M and 5M pilots have separate audited manifests and target lists.
 """
 
@@ -31,6 +32,7 @@ import torch
 from omegaconf import OmegaConf
 
 from optollama.stage1 import evaluate as ev
+from scripts import stage1_fractional
 
 # Pilot used test rows 256..319. Exclude exact training and validation matches
 # on any of spectrum, raw stack or raster, and repeated test entries.
@@ -71,11 +73,13 @@ def held_out(grid, settings, *, progress=True):
             print(f"{settings['steps']} steps: {j}/1000 targets in {time.monotonic() - started:.1f} s", flush=True)
 
 
-def sampling_plan(run, step, settings, counts):
+def sampling_plan(run, step, settings, counts, *, fractional=False):
     """Reserve the original output name for the 32-step baseline."""
     plan = []
     for count in counts:
         name = "heldout1000" if count == 32 else f"heldout1000-sampling{count}"
+        if fractional:
+            name = f"heldout1000-fractional{count}"
         path = run / f"eval-{name}-step{step}.json"
         plan.append((dict(settings, name=name, steps=count), path))
     return plan
@@ -106,6 +110,9 @@ def write_metrics(report, path):
                 **{f"failed_{k}": sum(not c["checks"][k] for c in t["candidates"]) for k in winner["checks"]},
                 diversity=best["diversity"], duplicate_rate=best["duplicate_rate"],
             )
+            if "time_grid" in settings:
+                row["time_grid"] = settings["time_grid"]
+                row["training_timesteps"] = settings["training_timesteps"]
             if i == 0:
                 writer = csv.DictWriter(f, fieldnames=row.keys())
                 writer.writeheader()
@@ -129,6 +136,7 @@ def main():
     parser.add_argument("run", type=Path)
     parser.add_argument("--check", action="store_true", help="Validate data and checkpoint on CPU only")
     parser.add_argument("--steps", type=int, nargs="+", help="Distinct sampling counts, e.g. 4 8 16 64 (default 32)")
+    parser.add_argument("--fractional", action="store_true", help="Use unrounded times, including above the training grid size")
     args = parser.parse_args()
     run = args.run
     cfg = json.loads((run / "config.json").read_text())
@@ -152,9 +160,16 @@ def main():
     settings.update(held_out=1000, targets={}, test_rows=rows)
     counts = args.steps or [settings["steps"]]
     limit = meta["model_config"]["timesteps"]
-    if len(set(counts)) != len(counts) or any(not 2 <= n <= limit for n in counts):
-        parser.error(f"Specify distinct sampling step counts between 2 and {limit}")
-    plan = sampling_plan(run, last["step"], settings, counts)
+    if len(set(counts)) != len(counts) or min(counts) < 2:
+        parser.error("Specify distinct sampling step counts of at least 2")
+    if args.fractional:
+        settings.update(time_grid="fractional-linear-v1", training_timesteps=limit)
+        for n in counts:
+            stage1_fractional.time_grid(limit, n)
+        print(f"Fractional times from {limit - 1} to 0, unrounded", flush=True)
+    elif max(counts) > limit:
+        parser.error(f"Integer sampling supports at most {limit} steps. Use --fractional for finer grids.")
+    plan = sampling_plan(run, last["step"], settings, counts, fractional=args.fractional)
     for _, path in plan:
         print(path, flush=True)
         if not args.check and (path.exists() or path.with_suffix(".csv").exists()):
@@ -175,9 +190,11 @@ def main():
                 raise ValueError("Nonunique spectra or depth fields")
         print("CPU preflight passed. No evaluation was run.")
         return
-    original = ev.targets
+    original, original_sample = ev.targets, ev.sample
     try:
         ev.targets = held_out
+        if args.fractional:
+            ev.sample = stage1_fractional.sample
         for config, path in plan:
             report = ev.evaluate(run, config, device="cuda")
             if [t["name"] for t in report["targets"]] != [f"test-{i}" for i in rows]:
@@ -185,7 +202,7 @@ def main():
             write_metrics(report, path.with_suffix(".csv"))
             del report
     finally:
-        ev.targets = original
+        ev.targets, ev.sample = original, original_sample
 
 
 if __name__ == "__main__":
